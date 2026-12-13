@@ -1,0 +1,15 @@
+# Dependencies
+node_modules/
+
+# Build outputs (Electron distributables)
+dist/
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+*.log

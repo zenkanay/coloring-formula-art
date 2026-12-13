@@ -1,0 +1,65 @@
+{
+  "name": "coloring-formula-art",
+  "version": "1.0.0",
+  "description": "Single-equation y = f(x) coloring art generator desktop app",
+  "author": "coloring-formula-art",
+  "main": "electron/main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test tests/core.test.mjs",
+    "dist": "electron-builder",
+    "dist:win": "electron-builder --win",
+    "dist:dir": "electron-builder --dir",
+    "dist:mac": "electron-builder --mac",
+    "dist:linux": "electron-builder --linux"
+  },
+  "build": {
+    "appId": "com.coloringformulaart.app",
+    "productName": "1本数式 塗り絵関数ジェネレーター",
+    "executableName": "ColoringFormulaArt",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "electron/**/*",
+      "src/**/*",
+      "assets/icon.ico",
+      "assets/icon.png",
+      "package.json"
+    ],
+    "win": {
+      "icon": "assets/icon.ico",
+      "target": [
+        { "target": "nsis", "arch": ["x64"] },
+        { "target": "portable", "arch": ["x64"] }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "1本数式 塗り絵関数ジェネレーター",
+      "artifactName": "ColoringFormulaArt-${version}-Setup.${ext}"
+    },
+    "portable": {
+      "artifactName": "ColoringFormulaArt-${version}-Portable.${ext}"
+    },
+    "mac": {
+      "icon": "assets/icon.png",
+      "category": "public.app-category.graphics-design",
+      "target": ["dmg", "zip"],
+      "artifactName": "ColoringFormulaArt-${version}-${arch}.${ext}"
+    },
+    "linux": {
+      "icon": "assets/icon.png",
+      "category": "Graphics",
+      "target": ["AppImage", "tar.gz"],
+      "artifactName": "ColoringFormulaArt-${version}-${arch}.${ext}"
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0"
+  }
+}

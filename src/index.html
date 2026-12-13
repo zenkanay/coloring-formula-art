@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>1本数式 塗り絵関数ジェネレーター</title>
+  <link rel="icon" type="image/png" href="../assets/icon.png" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="toolbar">
+      <div class="mode-group" role="radiogroup" aria-label="編集モード">
+        <label class="mode-pill">
+          <input type="radio" name="mode" value="add" checked />
+          <span>点を打つ</span>
+        </label>
+        <label class="mode-pill">
+          <input type="radio" name="mode" value="split" />
+          <span>曲線で分ける</span>
+        </label>
+        <label class="mode-pill">
+          <input type="radio" name="mode" value="move" />
+          <span>点を移動</span>
+        </label>
+      </div>
+
+      <div class="toolbar-divider"></div>
+
+      <div class="toolbar-actions">
+        <button id="btn-import" type="button">インポート</button>
+        <button id="btn-undo" type="button" class="icon-btn" title="元に戻す (Ctrl+Z)" aria-label="元に戻す">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 14L4 9l5-5" />
+            <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
+          </svg>
+        </button>
+        <button id="btn-redo" type="button" class="icon-btn" title="やり直す (Ctrl+Y)" aria-label="やり直す">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M15 14l5-5-5-5" />
+            <path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13" />
+          </svg>
+        </button>
+        <button id="btn-reset-view" type="button">表示リセット</button>
+        <button id="btn-clear" type="button">クリア</button>
+      </div>
+    </header>
+
+    <main class="middle">
+      <section class="canvas-wrap" id="canvas-wrap">
+        <canvas id="plot-canvas"></canvas>
+        <div id="plot-legend" class="plot-legend hidden" aria-label="表示切替"></div>
+      </section>
+
+      <aside class="side-panel">
+        <h2 class="panel-title">設定・操作</h2>
+
+        <div class="field-group">
+          <label for="input-sigma">σ（滑らかさ）</label>
+          <div class="input-with-check">
+            <input id="input-sigma" type="number" step="any" min="0.0001" value="1.5" readonly />
+            <label class="check-label">
+              <input id="chk-auto-sigma" type="checkbox" checked />
+              <span>自動</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label for="input-k">k（波の細かさ）</label>
+          <div class="input-with-check">
+            <input id="input-k" type="number" step="any" min="0.1" value="15" readonly />
+            <label class="check-label">
+              <input id="chk-auto-k" type="checkbox" checked />
+              <span>自動</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label for="input-y0">収束値 y₀</label>
+          <div class="input-with-check">
+            <input id="input-y0" type="number" step="any" value="0" />
+            <button id="btn-y0-extreme-avg" type="button" class="compact-btn" title="★（左端・右端）の y 座標の平均を収束値に設定">★平均</button>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="check-label window-toggle">
+            <input id="chk-window" type="checkbox" checked />
+            <span>外側の飛び出しを抑える（窓関数）</span>
+          </label>
+        </div>
+
+        <div class="field-group">
+          <label for="select-endpoint-mode">★（左端・右端）の扱い</label>
+          <select id="select-endpoint-mode">
+            <option value="split" selected>上か下の一方に振り分け</option>
+            <option value="both">両方（U・L共通で閉じる）</option>
+          </select>
+        </div>
+
+        <div class="field-group">
+          <label title="左端★と右端★の平均位置（中点）です。値を変えると絵全体が移動します。">絵の位置（★の中点）</label>
+          <div class="coord-inputs">
+            <label class="coord-field">
+              <span>x</span>
+              <input id="input-center-x" type="number" step="any" disabled />
+            </label>
+            <label class="coord-field">
+              <span>y</span>
+              <input id="input-center-y" type="number" step="any" disabled />
+            </label>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <div class="field-header-row">
+            <label title="絵全体の横幅と高さです。★の中点を基準に拡大・縮小します。">絵のサイズ</label>
+            <label class="check-label">
+              <input id="chk-lock-aspect" type="checkbox" checked />
+              <span>比率固定</span>
+            </label>
+          </div>
+          <div class="coord-inputs">
+            <label class="coord-field">
+              <span>幅</span>
+              <input id="input-size-w" type="number" step="any" min="0.0001" disabled />
+            </label>
+            <label class="coord-field">
+              <span>高さ</span>
+              <input id="input-size-h" type="number" step="any" min="0.0001" disabled />
+            </label>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label for="select-format">出力形式</label>
+          <select id="select-format">
+            <option value="desmos">LaTeX</option>
+            <option value="text">標準数式 (テキスト)</option>
+            <option value="python">Python (NumPy)</option>
+          </select>
+        </div>
+
+        <div class="side-buttons">
+          <button id="btn-generate" type="button" class="primary" title="関数を生成 (Enter)">関数を生成</button>
+          <button id="btn-copy" type="button">数式をコピー</button>
+        </div>
+
+        <hr class="panel-divider" />
+
+        <div class="guide-box">
+          <p class="guide-heading">使い方</p>
+          <ol>
+            <li>点を打つかインポート（右クリックで近くの点を削除）</li>
+            <li>「点を移動」で点全体をドラッグ移動（Shiftで縦横固定）</li>
+            <li>「曲線で分ける」で上下を分ける仕切り線をドラッグ</li>
+            <li>自動で関数が生成されます（「数式をコピー」でコピー）</li>
+          </ol>
+          <p class="guide-heading">表示操作</p>
+          <ul>
+            <li>ホイール：拡大・縮小</li>
+            <li>右ドラッグ：座標平面を移動</li>
+          </ul>
+        </div>
+      </aside>
+    </main>
+
+    <footer class="bottom-bar">
+      <div class="formula-header">
+        <label for="formula-output">生成された数式:</label>
+        <div class="formula-tabs" role="tablist" aria-label="表示・コピーする関数">
+          <button type="button" class="formula-tab active" data-target="f">f(x)</button>
+          <button type="button" class="formula-tab" data-target="u">U(x)</button>
+          <button type="button" class="formula-tab" data-target="l">L(x)</button>
+        </div>
+      </div>
+      <textarea id="formula-output" readonly rows="3" spellcheck="false" placeholder="ここに生成された数式が表示されます"></textarea>
+      <div id="status-bar" class="status-bar">
+        座標平面をクリックして点を打つか、「インポート」から点データを読み込んでください。
+      </div>
+    </footer>
+  </div>
+
+  <!-- Import Modal -->
+  <div id="import-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="import-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="import-modal-title">座標データのインポート</h3>
+        <button id="btn-modal-close" type="button" class="icon-close" aria-label="閉じる">&times;</button>
+      </div>
+
+      <div class="modal-top-actions">
+        <button id="btn-open-file" type="button">ファイルを開く (CSV / TXT / JSON)...</button>
+        <input id="file-input-fallback" type="file" accept=".csv,.txt,.json,.tsv,.py" class="hidden" />
+      </div>
+
+      <p class="modal-guide">
+        1行に「x, y」を並べるか、JSON配列 / Python配列 (X=[...], Y=[...]) を貼り付けてください。<br />
+        例: <code>-2.5, 1.4</code> または <code>[[-2.5, 1.4], [0, 3.0], [2.5, 1.2]]</code>
+      </p>
+
+      <textarea
+        id="import-textarea"
+        class="modal-textarea"
+        spellcheck="false"
+        placeholder="-3.0, 0.0&#10;0.0, 2.5&#10;3.0, 0.0"
+      ></textarea>
+
+      <div id="import-error" class="modal-error hidden"></div>
+
+      <div class="modal-actions">
+        <button id="btn-import-cancel" type="button">キャンセル</button>
+        <button id="btn-import-submit" type="button" class="primary">取り込む</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./renderer.js"></script>
+</body>
+</html>
