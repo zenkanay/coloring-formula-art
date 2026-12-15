@@ -1369,9 +1369,8 @@ function buildHeightScanEngine(strips, config) {
   }));
 
   const evalScanRel = (x) => {
-    const cosVal = Math.max(-1.0, Math.min(1.0, Math.cos(omegaVal * x)));
-    const tri = Math.acos(cosVal) / Math.PI;
-    return yTopRel - ySpan * tri;
+    const wave = 0.5 * (1.0 - Math.cos(omegaVal * x));
+    return yTopRel - ySpan * wave;
   };
 
   const evalEnvelopeAt = (x) => {
@@ -2615,16 +2614,16 @@ export function formatMeshFormula(model, fmt = "desmos", decimals = 4, target = 
     const ySpanStr = fmtPositiveDenom(model.ySpan, decimals);
     const csStr = fmtPositiveDenom(model.scaleCs, decimals);
 
-    let triExpr;
+    let scanExpr;
     if (fmt === "desmos") {
-      triExpr = `\\frac{\\arccos\\left(\\cos\\left(${wStr}x\\right)\\right)}{\\pi}`;
+      scanExpr = `\\frac{1-\\cos\\left(${wStr}x\\right)}{2}`;
     } else if (fmt === "text") {
-      triExpr = `(arccos(cos(${wStr}*x))/pi)`;
+      scanExpr = `((1-cos(${wStr}*x))/2)`;
     } else {
-      triExpr = `(np.arccos(np.cos(${wStr}*x))/np.pi)`;
+      scanExpr = `((1 - np.cos(${wStr}*x))/2)`;
     }
 
-    const spanTerm = ySpanStr === "1" ? triExpr : formatMulExpr(ySpanStr, triExpr, fmt);
+    const spanTerm = ySpanStr === "1" ? scanExpr : formatMulExpr(ySpanStr, scanExpr, fmt);
     const yScanExpr =
       Math.abs(yTopRelRounded) < 0.5 * (10 ** -decimals) ? `-${spanTerm}` : `${yTopRelStr} - ${spanTerm}`;
     const yScanParen = wrapParens(yScanExpr, fmt);

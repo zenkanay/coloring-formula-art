@@ -735,7 +735,20 @@ test("buildMeshColoringModel & formatMeshFormula: 2 vertically stacked holes (di
   const textStr = formatMeshFormula(model, "text", 4, "f");
   const pythonStr = formatMeshFormula(model, "python", 4, "f");
   assert.ok(!desmosStr.includes("1e-"));
-  assert.ok(textStr.includes("arccos(cos("));
+  assert.ok(!desmosStr.includes("arccos"));
+  assert.ok(!textStr.includes("arccos"));
+  assert.ok(textStr.includes("((1-cos("));
+
+  // Verify C-infinity smoothness (no kink at scan turnarounds x = 0 and x = pi/omega)
+  const hDiff = 1e-6;
+  for (const xTurn of [0.0, Math.PI / model.omega]) {
+    const dLeft = (model.evalColoring(xTurn) - model.evalColoring(xTurn - hDiff)) / hDiff;
+    const dRight = (model.evalColoring(xTurn + hDiff) - model.evalColoring(xTurn)) / hDiff;
+    assert.ok(
+      Math.abs(dLeft - dRight) < 1e-3,
+      `Expected smooth derivative across x=${xTurn}: dLeft=${dLeft}, dRight=${dRight}`,
+    );
+  }
 
   for (const x of [-8.0, -3.4, xTop, xMid, xBot, 3.4, 8.0]) {
     const pyVal = evalPythonFormulaAt(pythonStr, x);
