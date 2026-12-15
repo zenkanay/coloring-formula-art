@@ -12,7 +12,13 @@ const PAINT_BASE_DIM = 320;
 const PAINT_MAX_DIM = 512;
 const PAINT_MIN_DIM = 32;
 const PAINT_PX_PER_UNIT = 32;
+const MIN_PIXELS_PER_UNIT = 1e-4;
+const MAX_PIXELS_PER_UNIT = 1e7;
 const PLOT_PAD = { left: 52, right: 18, top: 18, bottom: 34 };
+
+function clampPixelsPerUnit(ppu) {
+  return Math.min(MAX_PIXELS_PER_UNIT, Math.max(MIN_PIXELS_PER_UNIT, ppu));
+}
 
 function computePaintPixelSize(frameW, frameH) {
   const w = Math.max(Number(frameW) || DEFAULT_CANVAS_W, 1e-6);
@@ -237,7 +243,11 @@ function formatTick(val, step) {
   if (Math.abs(val) < step * 1e-6) {
     return "0";
   }
-  const decimals = Math.max(0, Math.min(6, -Math.floor(Math.log10(step)) + 1));
+  const absVal = Math.abs(val);
+  if (absVal >= 1e6 || (absVal > 0 && absVal < 1e-4 && step < 1e-4)) {
+    return val.toExponential(2).replace(/\.?0+e/, "e");
+  }
+  const decimals = Math.max(0, Math.min(10, -Math.floor(Math.log10(step)) + 1));
   return Number(val.toFixed(decimals)).toString();
 }
 
@@ -974,7 +984,7 @@ function resetView(redraw = true) {
   const ySpan = Math.max(bounds.yMax - bounds.yMin, 2);
   state.centerX = 0.5 * (bounds.xMin + bounds.xMax);
   state.centerY = 0.5 * (bounds.yMin + bounds.yMax);
-  state.pixelsPerUnit = Math.max(Math.min(rect.w / (xSpan * 1.25), rect.h / (ySpan * 1.25)), 1e-4);
+  state.pixelsPerUnit = clampPixelsPerUnit(Math.min(rect.w / (xSpan * 1.25), rect.h / (ySpan * 1.25)));
   updateBrushCursor();
   if (redraw) {
     drawCanvas();
@@ -1962,9 +1972,8 @@ plotCanvas.addEventListener("pointermove", (e) => {
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       const midX = 0.5 * (pts[0].x + pts[1].x);
       const midY = 0.5 * (pts[0].y + pts[1].y);
-      const nextPpu = Math.min(
-        Math.max(pinchState.pixelsPerUnit * (dist / Math.max(pinchState.dist, 1)), 0.2),
-        8000,
+      const nextPpu = clampPixelsPerUnit(
+        pinchState.pixelsPerUnit * (dist / Math.max(pinchState.dist, 1)),
       );
       state.pixelsPerUnit = nextPpu;
       const plotRect = getPlotRect();
@@ -2051,7 +2060,7 @@ plotCanvas.addEventListener(
     const before = screenToData(sx, sy);
 
     const zoomFactor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-    const nextPpu = Math.min(Math.max(state.pixelsPerUnit * zoomFactor, 0.2), 8000);
+    const nextPpu = clampPixelsPerUnit(state.pixelsPerUnit * zoomFactor);
     state.pixelsPerUnit = nextPpu;
 
     const plotRect = getPlotRect();
