@@ -2,16 +2,6 @@ const { app, BrowserWindow, Menu, clipboard, dialog, ipcMain } = require("electr
 const fs = require("node:fs/promises");
 const path = require("node:path");
 
-function decodePointsBuffer(buffer) {
-  try {
-    const utf8 = new TextDecoder("utf-8", { fatal: true });
-    return utf8.decode(buffer).replace(/^\uFEFF/, "");
-  } catch {
-    const sjis = new TextDecoder("shift_jis");
-    return sjis.decode(buffer);
-  }
-}
-
 function createWindow() {
   const iconPath = path.join(
     __dirname,
@@ -43,23 +33,33 @@ app.whenReady().then(() => {
     app.dock.setIcon(path.join(__dirname, "..", "assets", "icon.png"));
   }
 
-  ipcMain.handle("dialog:openFile", async (event) => {
+  ipcMain.handle("dialog:openImageFile", async (event) => {
     const owner = BrowserWindow.fromWebContents(event.sender) || undefined;
     const result = await dialog.showOpenDialog(owner, {
-      title: "座標ファイルを選択",
+      title: "画像ファイルを選択",
       properties: ["openFile"],
       filters: [
-        { name: "座標ファイル", extensions: ["csv", "txt", "json", "tsv", "py"] },
+        { name: "画像ファイル", extensions: ["png", "jpg", "jpeg", "webp", "bmp", "gif"] },
         { name: "すべてのファイル", extensions: ["*"] },
       ],
     });
     if (result.canceled || !result.filePaths.length) {
-      return { canceled: true, content: "", filePath: "" };
+      return { canceled: true, dataUrl: "", fileName: "", filePath: "" };
     }
     const filePath = result.filePaths[0];
     const buffer = await fs.readFile(filePath);
-    const content = decodePointsBuffer(buffer);
-    return { canceled: false, content, filePath };
+    const ext = path.extname(filePath).toLowerCase();
+    const mimeMap = {
+      ".png": "image/png",
+      ".jpg": "image/jpeg",
+      ".jpeg": "image/jpeg",
+      ".webp": "image/webp",
+      ".bmp": "image/bmp",
+      ".gif": "image/gif",
+    };
+    const mime = mimeMap[ext] || "image/png";
+    const dataUrl = `data:${mime};base64,${buffer.toString("base64")}`;
+    return { canceled: false, dataUrl, fileName: path.basename(filePath), filePath };
   });
 
   ipcMain.handle("clipboard:writeText", (_event, text) => {

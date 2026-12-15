@@ -3,32 +3,49 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="画像や手描きイラストを1本の連続な陽関数 y = f(x) に変換するWebアプリ" />
+  <meta name="theme-color" content="#4c46d8" />
   <title>1本数式 塗り絵関数ジェネレーター</title>
-  <link rel="icon" type="image/png" href="../assets/icon.png" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="icon" type="image/png" href="./icon.png" />
+  <link rel="apple-touch-icon" href="./icon.png" />
+  <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <div class="app-shell">
     <header class="toolbar">
+      <div class="toolbar-actions">
+        <button id="btn-open-image" type="button" class="primary">画像を開く</button>
+        <input id="image-file-fallback" type="file" accept="image/*" class="hidden" />
+      </div>
+
+      <div class="toolbar-divider"></div>
+
       <div class="mode-group" role="radiogroup" aria-label="編集モード">
         <label class="mode-pill">
-          <input type="radio" name="mode" value="add" checked />
-          <span>点を打つ</span>
+          <input type="radio" name="mode" value="view" checked />
+          <span>表示・移動</span>
         </label>
         <label class="mode-pill">
-          <input type="radio" name="mode" value="split" />
-          <span>曲線で分ける</span>
+          <input type="radio" name="mode" value="draw" />
+          <span>黒ブラシ</span>
         </label>
         <label class="mode-pill">
-          <input type="radio" name="mode" value="move" />
-          <span>点を移動</span>
+          <input type="radio" name="mode" value="erase" />
+          <span>消しゴム</span>
         </label>
+      </div>
+
+      <div id="brush-size-control" class="brush-size-control">
+        <label for="input-brush-size">太さ</label>
+        <input id="input-brush-size" type="range" min="2" max="36" step="1" value="12" />
+        <span id="brush-size-val" class="img-range-val">12</span>
       </div>
 
       <div class="toolbar-divider"></div>
 
       <div class="toolbar-actions">
-        <button id="btn-import" type="button">インポート</button>
         <button id="btn-undo" type="button" class="icon-btn" title="元に戻す (Ctrl+Z)" aria-label="元に戻す">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M9 14L4 9l5-5" />
@@ -49,90 +66,159 @@
     <main class="middle">
       <section class="canvas-wrap" id="canvas-wrap">
         <canvas id="plot-canvas"></canvas>
+        <canvas id="paint-overlay-canvas"></canvas>
+        <div id="brush-cursor" class="brush-cursor hidden" aria-hidden="true"></div>
+        <div id="drop-overlay" class="drop-overlay hidden">画像をドロップして読み込み</div>
         <div id="plot-legend" class="plot-legend hidden" aria-label="表示切替"></div>
       </section>
 
       <aside class="side-panel">
         <h2 class="panel-title">設定・操作</h2>
 
-        <div class="field-group">
-          <label for="input-sigma">σ（滑らかさ）</label>
-          <div class="input-with-check">
-            <input id="input-sigma" type="number" step="any" min="0.0001" value="1.5" readonly />
-            <label class="check-label">
-              <input id="chk-auto-sigma" type="checkbox" checked />
-              <span>自動</span>
-            </label>
+        <div id="source-card" class="source-card">
+          <div class="source-card-top">
+            <span id="source-badge" class="source-badge is-empty">未選択</span>
+            <span id="source-name" class="source-name">画像または手描き</span>
           </div>
+          <div id="source-meta" class="source-meta">画像を開くか、黒ブラシで描いて変換します</div>
         </div>
 
-        <div class="field-group">
-          <label for="input-k">k（波の細かさ）</label>
-          <div class="input-with-check">
-            <input id="input-k" type="number" step="any" min="0.1" value="15" readonly />
-            <label class="check-label">
-              <input id="chk-auto-k" type="checkbox" checked />
-              <span>自動</span>
-            </label>
-          </div>
-        </div>
+        <details class="settings-section" open>
+          <summary class="settings-summary">画像・抽出設定</summary>
+          <div class="settings-body">
+            <div id="image-binary-controls" class="image-binary-controls is-disabled">
+              <div class="field-group">
+                <div class="field-header-row">
+                  <label for="img-threshold">2値化しきい値</label>
+                  <span id="img-threshold-val" class="img-range-val">128</span>
+                </div>
+                <input id="img-threshold" type="range" min="1" max="254" value="128" />
+              </div>
 
-        <div class="field-group">
-          <label for="input-y0">収束値 y₀</label>
-          <div class="input-with-check">
-            <input id="input-y0" type="number" step="any" value="0" />
-            <button id="btn-y0-extreme-avg" type="button" class="compact-btn" title="★（左端・右端）の y 座標の平均を収束値に設定">★平均</button>
-          </div>
-        </div>
+              <div class="field-group">
+                <label class="check-label">
+                  <input id="img-invert" type="checkbox" />
+                  <span>白黒反転（明るい部分を塗る）</span>
+                </label>
+              </div>
+            </div>
 
-        <div class="field-group">
-          <label class="check-label window-toggle">
-            <input id="chk-window" type="checkbox" checked />
-            <span>外側の飛び出しを抑える（窓関数）</span>
-          </label>
-        </div>
+            <div class="field-group">
+              <label for="img-detail">細かさ（セル上限）</label>
+              <select id="img-detail">
+                <option value="light">軽め（最大35セル）</option>
+                <option value="standard">標準（最大75セル）</option>
+                <option value="high">高精細（最大120セル）</option>
+                <option value="ultra">超高精細（最大200セル）</option>
+                <option value="extreme">極細（最大600セル）</option>
+                <option value="max">最大（最大1200セル）</option>
+                <option value="unlimited" selected>無制限（すべて抽出）</option>
+                <option value="custom">数値指定...</option>
+              </select>
+            </div>
 
-        <div class="field-group">
-          <label for="select-endpoint-mode">★（左端・右端）の扱い</label>
-          <select id="select-endpoint-mode">
-            <option value="split" selected>上か下の一方に振り分け</option>
-            <option value="both">両方（U・L共通で閉じる）</option>
-          </select>
-        </div>
+            <div id="img-custom-cells-wrap" class="field-group hidden">
+              <label for="img-custom-cells">カスタムセル上限（1〜5000）</label>
+              <input id="img-custom-cells" type="number" min="1" max="5000" step="10" value="500" />
+            </div>
+          </div>
+        </details>
 
-        <div class="field-group">
-          <label title="左端★と右端★の平均位置（中点）です。値を変えると絵全体が移動します。">絵の位置（★の中点）</label>
-          <div class="coord-inputs">
-            <label class="coord-field">
-              <span>x</span>
-              <input id="input-center-x" type="number" step="any" disabled />
-            </label>
-            <label class="coord-field">
-              <span>y</span>
-              <input id="input-center-y" type="number" step="any" disabled />
-            </label>
-          </div>
-        </div>
+        <details class="settings-section">
+          <summary class="settings-summary">位置・サイズ</summary>
+          <div class="settings-body">
+            <div class="field-group">
+              <label title="絵全体の中心座標です。値を変えると座標平面上の位置が移動します。">絵の位置（中心）</label>
+              <div class="coord-inputs">
+                <label class="coord-field">
+                  <span>x</span>
+                  <input id="input-pos-x" type="number" step="any" disabled />
+                </label>
+                <label class="coord-field">
+                  <span>y</span>
+                  <input id="input-pos-y" type="number" step="any" disabled />
+                </label>
+              </div>
+            </div>
 
-        <div class="field-group">
-          <div class="field-header-row">
-            <label title="絵全体の横幅と高さです。★の中点を基準に拡大・縮小します。">絵のサイズ</label>
-            <label class="check-label">
-              <input id="chk-lock-aspect" type="checkbox" checked />
-              <span>比率固定</span>
-            </label>
+            <div class="field-group">
+              <div class="field-header-row">
+                <label title="絵全体の横幅と高さです。中心を基準に拡大・縮小します。">絵のサイズ</label>
+                <label class="check-label">
+                  <input id="chk-lock-aspect" type="checkbox" checked />
+                  <span>比率固定</span>
+                </label>
+              </div>
+              <div class="coord-inputs">
+                <label class="coord-field">
+                  <span>幅</span>
+                  <input id="input-size-w" type="number" step="any" min="0.01" disabled />
+                </label>
+                <label class="coord-field">
+                  <span>高さ</span>
+                  <input id="input-size-h" type="number" step="any" min="0.01" disabled />
+                </label>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label title="黒ブラシで描ける枠の横幅・高さです。既存の絵は引き伸ばさず枠だけ広げます。">キャンバスサイズ（手描き）</label>
+              <div class="coord-inputs">
+                <label class="coord-field">
+                  <span>幅</span>
+                  <input id="input-canvas-w" type="number" step="any" min="0.5" value="10" />
+                </label>
+                <label class="coord-field">
+                  <span>高さ</span>
+                  <input id="input-canvas-h" type="number" step="any" min="0.5" value="10" />
+                </label>
+              </div>
+            </div>
           </div>
-          <div class="coord-inputs">
-            <label class="coord-field">
-              <span>幅</span>
-              <input id="input-size-w" type="number" step="any" min="0.0001" disabled />
-            </label>
-            <label class="coord-field">
-              <span>高さ</span>
-              <input id="input-size-h" type="number" step="any" min="0.0001" disabled />
-            </label>
+        </details>
+
+        <details class="settings-section">
+          <summary class="settings-summary">数式パラメータ</summary>
+          <div class="settings-body">
+            <div class="field-group">
+              <label for="input-k">k（波の細かさ）</label>
+              <div class="input-with-check">
+                <input id="input-k" type="number" step="any" min="0.1" value="" readonly />
+                <label class="check-label">
+                  <input id="chk-auto-k" type="checkbox" checked />
+                  <span>自動</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label for="input-omega">ω（メッシュ切替）</label>
+              <div class="input-with-check">
+                <input id="input-omega" type="number" step="any" min="0.1" value="" readonly />
+                <label class="check-label">
+                  <input id="chk-auto-omega" type="checkbox" checked />
+                  <span>自動</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label for="input-beta">β（切替の鋭さ）</label>
+              <div class="input-with-check">
+                <input id="input-beta" type="number" step="any" min="1" value="" readonly />
+                <label class="check-label">
+                  <input id="chk-auto-beta" type="checkbox" checked />
+                  <span>自動</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label for="input-y0">収束値 y₀</label>
+              <input id="input-y0" type="number" step="any" value="0" />
+            </div>
           </div>
-        </div>
+        </details>
 
         <div class="field-group">
           <label for="select-format">出力形式</label>
@@ -148,73 +234,37 @@
           <button id="btn-copy" type="button">数式をコピー</button>
         </div>
 
-        <hr class="panel-divider" />
-
-        <div class="guide-box">
-          <p class="guide-heading">使い方</p>
-          <ol>
-            <li>点を打つかインポート（右クリックで近くの点を削除）</li>
-            <li>「点を移動」で点全体をドラッグ移動（Shiftで縦横固定）</li>
-            <li>「曲線で分ける」で上下を分ける仕切り線をドラッグ</li>
-            <li>自動で関数が生成されます（「数式をコピー」でコピー）</li>
-          </ol>
-          <p class="guide-heading">表示操作</p>
-          <ul>
-            <li>ホイール：拡大・縮小</li>
-            <li>右ドラッグ：座標平面を移動</li>
-          </ul>
-        </div>
+        <details class="settings-section">
+          <summary class="settings-summary">使い方・操作</summary>
+          <div class="settings-body">
+            <div class="guide-box">
+              <p class="guide-heading">使い方</p>
+              <ol>
+                <li>「画像を開く」・ドロップ・<code>Ctrl+V</code> で下絵を表示</li>
+                <li>「黒ブラシ / 消しゴム」で直接描いたり修正</li>
+                <li>「関数を生成」(Enter) で1本数式に変換</li>
+              </ol>
+              <p class="guide-heading">表示操作</p>
+              <ul>
+                <li>ホイール / 2本指ピンチ：拡大・縮小</li>
+                <li>左ドラッグ(表示) / 右ドラッグ：移動</li>
+                <li><code>[</code> <code>]</code> キー：ブラシ太さ変更</li>
+              </ul>
+            </div>
+          </div>
+        </details>
       </aside>
     </main>
 
     <footer class="bottom-bar">
       <div class="formula-header">
-        <label for="formula-output">生成された数式:</label>
-        <div class="formula-tabs" role="tablist" aria-label="表示・コピーする関数">
-          <button type="button" class="formula-tab active" data-target="f">f(x)</button>
-          <button type="button" class="formula-tab" data-target="u">U(x)</button>
-          <button type="button" class="formula-tab" data-target="l">L(x)</button>
-        </div>
+        <label for="formula-output">生成された数式 (y = f(x)):</label>
       </div>
       <textarea id="formula-output" readonly rows="3" spellcheck="false" placeholder="ここに生成された数式が表示されます"></textarea>
       <div id="status-bar" class="status-bar">
-        座標平面をクリックして点を打つか、「インポート」から点データを読み込んでください。
+        「画像を開く」（または画像をドロップ）するか、「黒ブラシ」で絵を描いて「関数を生成」を押してください。
       </div>
     </footer>
-  </div>
-
-  <!-- Import Modal -->
-  <div id="import-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="import-modal-title">
-    <div class="modal-card">
-      <div class="modal-header">
-        <h3 id="import-modal-title">座標データのインポート</h3>
-        <button id="btn-modal-close" type="button" class="icon-close" aria-label="閉じる">&times;</button>
-      </div>
-
-      <div class="modal-top-actions">
-        <button id="btn-open-file" type="button">ファイルを開く (CSV / TXT / JSON)...</button>
-        <input id="file-input-fallback" type="file" accept=".csv,.txt,.json,.tsv,.py" class="hidden" />
-      </div>
-
-      <p class="modal-guide">
-        1行に「x, y」を並べるか、JSON配列 / Python配列 (X=[...], Y=[...]) を貼り付けてください。<br />
-        例: <code>-2.5, 1.4</code> または <code>[[-2.5, 1.4], [0, 3.0], [2.5, 1.2]]</code>
-      </p>
-
-      <textarea
-        id="import-textarea"
-        class="modal-textarea"
-        spellcheck="false"
-        placeholder="-3.0, 0.0&#10;0.0, 2.5&#10;3.0, 0.0"
-      ></textarea>
-
-      <div id="import-error" class="modal-error hidden"></div>
-
-      <div class="modal-actions">
-        <button id="btn-import-cancel" type="button">キャンセル</button>
-        <button id="btn-import-submit" type="button" class="primary">取り込む</button>
-      </div>
-    </div>
   </div>
 
   <script type="module" src="./renderer.js"></script>

@@ -1,0 +1,21 @@
+{
+  "name": "1本数式 塗り絵関数ジェネレーター",
+  "short_name": "塗り絵関数",
+  "description": "画像や手描きイラストを1本の連続な陽関数 y = f(x) に変換するWebアプリ",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#f5f6f8",
+  "theme_color": "#4c46d8",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    },
+    {
+      "src": "./icon.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

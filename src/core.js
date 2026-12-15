@@ -1120,3 +1120,1617 @@ export function resizePointsTo(points, options = {}) {
     origin: center,
   };
 }
+
+export const DEFAULT_MESH_BETA = 20;
+
+const HEIGHT_SCAN_POWER = 3;
+const HEIGHT_SCAN_PURITY_POWER = 6;
+const HEIGHT_SCAN_DELTA = 1e-10;
+const HEIGHT_SCAN_DELTA_STR = "0.0000000001";
+
+export function estimateOmega(refSpan, xSpan, targetSlices = 12) {
+  const span = Math.max(Number(refSpan) || 0, (Number(xSpan) || 1) * 0.08, 1e-4);
+  return Math.max(Number(((Math.PI * targetSlices) / span).toFixed(2)), 0.5);
+}
+
+function makeRegionWindow(xMin, xMax, alphaScale = 35.0, minAlpha = 0) {
+  const span = Math.max(xMax - xMin, 1e-4);
+  const winA = xMin;
+  const winB = xMax;
+  const winAlpha = Math.max(alphaScale / span, minAlpha);
+  return {
+    winA,
+    winB,
+    winAlpha,
+    eval(x) {
+      return stableSigmoid(winAlpha * (x - winA)) * stableSigmoid(-winAlpha * (x - winB));
+    },
+  };
+}
+
+function evalGaussianSum(x, centers, weights, sigmas) {
+  let total = 0.0;
+  for (let i = 0; i < centers.length; i++) {
+    const dx = x - centers[i];
+    const si = sigmas[i];
+    total += weights[i] * Math.exp(-(dx * dx) / (2.0 * si * si));
+  }
+  return total;
+}
+
+function medianValue(arr, fallback = 1.0) {
+  if (!arr || arr.length === 0) {
+    return fallback;
+  }
+  const sorted = [...arr].sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 === 1 ? sorted[mid] : 0.5 * (sorted[mid - 1] + sorted[mid]);
+}
+
+function holesOverlapInX(holeModels) {
+  for (let i = 0; i < holeModels.length; i++) {
+    const a1 = holeModels[i].model.xMin;
+    const b1 = holeModels[i].model.xMax;
+    for (let j = i + 1; j < holeModels.length; j++) {
+      const a2 = holeModels[j].model.xMin;
+      const b2 = holeModels[j].model.xMax;
+      if (Math.max(a1, a2) < Math.min(b1, b2) - 1e-6) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function estimateStripsVerticalBounds(strips, y0Val) {
+  let yBot = Infinity;
+  let yTop = -Infinity;
+  const nPts = 14;
+  for (const s of strips) {
+    const span = Math.max(s.b - s.a, 1e-6);
+    for (let i = 0; i <= nPts; i++) {
+      const x = s.a + (span * i) / nPts;
+      const u = y0Val + s.evalUpperRel(x);
+      const l = y0Val + s.evalLowerRel(x);
+      if (Number.isFinite(u) && u > yTop) yTop = u;
+      if (Number.isFinite(l) && l < yBot) yBot = l;
+    }
+  }
+  if (!Number.isFinite(yBot) || !Number.isFinite(yTop) || yTop <= yBot) {
+    return { yBot: y0Val - 1, yTop: y0Val + 1 };
+  }
+  const margin = Math.max((yTop - yBot) * 0.02, 0.05);
+  return { yBot: yBot - margin, yTop: yTop + margin };
+}
+
+function percentileLower(sortedArr, p) {
+  if (!sortedArr || sortedArr.length === 0) {
+    return null;
+  }
+  const idx = Math.max(0, Math.min(sortedArr.length - 1, Math.floor((sortedArr.length - 1) * p)));
+  return sortedArr[idx];
+}
+
+function analyzeStripGeometry(strips, xMin, xMax, y0Val, sampleSteps = 220) {
+  const xSpan = Math.max(xMax - xMin, 1e-6);
+  const { yBot, yTop } = estimateStripsVerticalBounds(strips, y0Val);
+  const ySpan = Math.max(yTop - yBot, 1e-4);
+
+  if (!strips || strips.length === 0) {
+    return {
+      xSpan,
+      ySpan,
+      hasStack: false,
+      maxStack: 1,
+      effStack: 1,
+      narrowWidth: null,
+      tightGapFrac: null,
+    };
+  }
+
+  const stripMeta = strips.map((s) => {
+    const w = Math.max(s.b - s.a, 0);
+    let hSum = 0;
+    const nPts = 5;
+    for (let j = 0; j < nPts; j++) {
+      const x = nPts === 1 ? s.a : s.a + (w * j) / (nPts - 1);
+      hSum += Math.max(s.evalUpperRel(x) - s.evalLowerRel(x), 0);
+    }
+    return {
+      w,
+      area: (hSum / nPts) * w,
+      stackedCols: 0,
+    };
+  });
+
+  const dxSample = xSpan / sampleSteps;
+  const stackedDepths = [];
+  const gapFracs = [];
+
+  for (let i = 0; i <= sampleSteps; i++) {
+    const x = xMin + (xSpan * i) / sampleSteps;
+    const active = [];
+    for (let sIdx = 0; sIdx < strips.length; sIdx++) {
+      const s = strips[sIdx];
+      if (x >= s.a && x <= s.b) {
+        active.push(sIdx);
+      }
+    }
+    if (active.length >= 2) {
+      stackedDepths.push(active.length);
+      const ycs = [];
+      for (const sIdx of active) {
+        stripMeta[sIdx].stackedCols += 1;
+        const s = strips[sIdx];
+        ycs.push(0.5 * (s.evalUpperRel(x) + s.evalLowerRel(x)));
+      }
+      ycs.sort((a, b) => a - b);
+      for (let j = 0; j < ycs.length - 1; j++) {
+        const gapFrac = (ycs[j + 1] - ycs[j]) / ySpan;
+        if (gapFrac > 1e-5) {
+          gapFracs.push(gapFrac);
+        }
+      }
+    }
+  }
+
+  const hasStack = stackedDepths.length > 0;
+  let maxStack = 1;
+  let effStack = 1;
+  if (hasStack) {
+    stackedDepths.sort((a, b) => a - b);
+    maxStack = stackedDepths[stackedDepths.length - 1];
+    effStack = percentileLower(stackedDepths, 0.9);
+  }
+
+  let narrowWidth = null;
+  if (hasStack) {
+    const stackedEntries = [];
+    let totalStackedArea = 0;
+    for (const meta of stripMeta) {
+      if (meta.stackedCols > 0) {
+        const effW = Math.min(meta.w, Math.max(meta.stackedCols * dxSample, dxSample));
+        stackedEntries.push({ area: meta.area, effW });
+        totalStackedArea += meta.area;
+      }
+    }
+    if (stackedEntries.length > 0) {
+      const filtered = stackedEntries.filter(
+        (e) => e.area >= totalStackedArea * 0.002 && e.effW >= xSpan * 0.006,
+      );
+      const candidates = filtered.length > 0 ? filtered : stackedEntries;
+      const widths = candidates.map((e) => e.effW).sort((a, b) => a - b);
+      narrowWidth = percentileLower(widths, 0.2);
+    }
+  }
+
+  let tightGapFrac = null;
+  if (gapFracs.length > 0) {
+    gapFracs.sort((a, b) => a - b);
+    tightGapFrac = percentileLower(gapFracs, 0.15);
+  }
+
+  return {
+    xSpan,
+    ySpan,
+    hasStack,
+    maxStack,
+    effStack,
+    narrowWidth,
+    tightGapFrac,
+  };
+}
+
+function computeAutoHeightScanBeta(geom) {
+  if (!geom.hasStack) {
+    return DEFAULT_MESH_BETA;
+  }
+  const betaFromGap = geom.tightGapFrac
+    ? Math.round(5.0 / Math.max(geom.tightGapFrac, 0.02))
+    : DEFAULT_MESH_BETA;
+  return Math.min(120, Math.max(DEFAULT_MESH_BETA, Math.round(geom.effStack * 4.5), betaFromGap));
+}
+
+function buildHeightScanEngine(strips, config) {
+  const {
+    y0Val,
+    omegaVal,
+    betaVal,
+    kVal,
+    xMin,
+    xMax,
+    useWindow = true,
+    isImageMesh = false,
+    fillModels = [],
+    holeModels = [],
+    sigma = 1.0,
+    adaptiveSigma = true,
+  } = config;
+
+  const xSpan = Math.max(xMax - xMin, 1e-6);
+  const { yBot, yTop } = estimateStripsVerticalBounds(strips, y0Val);
+  const yBotRel = yBot - y0Val;
+  const yTopRel = yTop - y0Val;
+  const ySpan = Math.max(yTop - yBot, 1e-4);
+  const scaleCs = betaVal / ySpan;
+  const minPad = Math.max(0.35 * (xSpan / 10.0), 1e-3);
+
+  const worstQ = (1.0 + betaVal * betaVal) ** -HEIGHT_SCAN_POWER;
+  const targetDelta = Math.min(HEIGHT_SCAN_DELTA, worstQ * 0.01);
+  const exp10 = Math.max(-18, Math.min(-10, Math.floor(Math.log10(Math.max(targetDelta, 1e-18)))));
+  const deltaVal = 10 ** exp10;
+  const deltaStr = `0.${"0".repeat(Math.max(0, -exp10 - 1))}1`;
+  const wcCutoff = Math.min(1e-15, deltaVal * 1e-3);
+  const padFactor = Math.max(34.0, -Math.log(Math.max(wcCutoff, 1e-30)));
+
+  const preparedStrips = strips.map((s) => ({
+    ...s,
+    pad: Math.max(minPad, padFactor / Math.max(s.winAlpha, 1e-4)),
+  }));
+
+  const evalScanRel = (x) => {
+    const cosVal = Math.max(-1.0, Math.min(1.0, Math.cos(omegaVal * x)));
+    const tri = Math.acos(cosVal) / Math.PI;
+    return yTopRel - ySpan * tri;
+  };
+
+  const evalEnvelopeAt = (x) => {
+    const yScanRel = evalScanRel(x);
+    let qSum = deltaVal;
+    let q2Sum = 0.0;
+    let uNum = 0.0;
+    let lNum = 0.0;
+    for (let idx = 0; idx < preparedStrips.length; idx++) {
+      const s = preparedStrips[idx];
+      if (x < s.a - s.pad || x > s.b + s.pad) {
+        continue;
+      }
+      const wc = s.evalWin(x);
+      if (wc <= wcCutoff) {
+        continue;
+      }
+      const uRel = s.evalUpperRel(x);
+      const lRel = s.evalLowerRel(x);
+      const ycRel = 0.5 * (uRel + lRel);
+      const d = scaleCs * (ycRel - yScanRel);
+      const inv = 1.0 / (1.0 + d * d);
+      const qc = wc * inv * inv * inv;
+      qSum += qc;
+      q2Sum += qc * qc;
+      uNum += qc * uRel;
+      lNum += qc * lRel;
+    }
+    const invQ = 1.0 / qSum;
+    return {
+      u: y0Val + uNum * invQ,
+      l: y0Val + lNum * invQ,
+      purity: q2Sum * invQ * invQ,
+    };
+  };
+
+  const evalUpper = (x) => evalEnvelopeAt(x).u;
+  const evalLower = (x) => evalEnvelopeAt(x).l;
+  const evalColoring = (x) => {
+    const { u, l, purity } = evalEnvelopeAt(x);
+    const p2 = purity * purity;
+    const damp = p2 * p2 * p2;
+    return 0.5 * (u + l) + 0.5 * (u - l) * damp * Math.sin(kVal * x);
+  };
+
+  const evalColoringRange = (xMinView, xMaxView, nSamples) => {
+    const count = Math.max(2, Math.floor(nSamples));
+    const yOut = new Float64Array(count);
+    const qSum = new Float64Array(count);
+    const q2Sum = new Float64Array(count);
+    const uNum = new Float64Array(count);
+    const lNum = new Float64Array(count);
+    const yScanArr = new Float64Array(count);
+    const viewSpan = Math.max(xMaxView - xMinView, 1e-9);
+    const dx = viewSpan / (count - 1);
+
+    for (let i = 0; i < count; i++) {
+      qSum[i] = deltaVal;
+      yScanArr[i] = evalScanRel(xMinView + i * dx);
+    }
+
+    for (let sIdx = 0; sIdx < preparedStrips.length; sIdx++) {
+      const s = preparedStrips[sIdx];
+      const left = s.a - s.pad;
+      const right = s.b + s.pad;
+      if (right < xMinView || left > xMaxView) {
+        continue;
+      }
+      const iStart = Math.max(0, Math.floor((left - xMinView) / dx));
+      const iEnd = Math.min(count - 1, Math.ceil((right - xMinView) / dx));
+      for (let i = iStart; i <= iEnd; i++) {
+        const xv = xMinView + i * dx;
+        const wc = s.evalWin(xv);
+        if (wc <= wcCutoff) {
+          continue;
+        }
+        const uRel = s.evalUpperRel(xv);
+        const lRel = s.evalLowerRel(xv);
+        const ycRel = 0.5 * (uRel + lRel);
+        const d = scaleCs * (ycRel - yScanArr[i]);
+        const inv = 1.0 / (1.0 + d * d);
+        const qc = wc * inv * inv * inv;
+        qSum[i] += qc;
+        q2Sum[i] += qc * qc;
+        uNum[i] += qc * uRel;
+        lNum[i] += qc * lRel;
+      }
+    }
+
+    for (let i = 0; i < count; i++) {
+      const invQ = 1.0 / qSum[i];
+      const xv = xMinView + i * dx;
+      const u = y0Val + uNum[i] * invQ;
+      const l = y0Val + lNum[i] * invQ;
+      const purity = q2Sum[i] * invQ * invQ;
+      const p2 = purity * purity;
+      const damp = p2 * p2 * p2;
+      yOut[i] = 0.5 * (u + l) + 0.5 * (u - l) * damp * Math.sin(kVal * xv);
+    }
+    return yOut;
+  };
+
+  return {
+    isMesh: true,
+    isImageMesh,
+    meshMode: "height-scan",
+    stripCount: preparedStrips.length,
+    y0: y0Val,
+    sigma,
+    adaptiveSigma,
+    k: kVal,
+    omega: omegaVal,
+    beta: betaVal,
+    useWindow: Boolean(useWindow),
+    xMin,
+    xMax,
+    yBot,
+    yTop,
+    yBotRel,
+    yTopRel,
+    ySpan,
+    scaleCs,
+    power: HEIGHT_SCAN_POWER,
+    purityPower: HEIGHT_SCAN_PURITY_POWER,
+    delta: deltaVal,
+    deltaStr,
+    fillModels,
+    holeModels,
+    strips: preparedStrips,
+    evalUpper,
+    evalLower,
+    evalColoring,
+    evalColoringRange,
+  };
+}
+
+function buildFillStripsWithHoles(fillModels, holeModels, xSpan, y0Val) {
+  // Assign each hole to its overlapping/nearest fill region
+  for (const hm of holeModels) {
+    const hMid = 0.5 * (hm.model.xMin + hm.model.xMax);
+    let bestFill = fillModels[0];
+    let bestDist = Infinity;
+    for (const fm of fillModels) {
+      if (hMid >= fm.model.xMin && hMid <= fm.model.xMax) {
+        bestFill = fm;
+        bestDist = 0;
+        break;
+      }
+      const dist = hMid < fm.model.xMin ? fm.model.xMin - hMid : hMid - fm.model.xMax;
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestFill = fm;
+      }
+    }
+    bestFill.assignedHoles.push(hm);
+  }
+
+  const tol = Math.max(xSpan * 1e-4, 1e-5);
+  const minWinAlpha = 60.0 / Math.max(xSpan / 10.0, 1e-4);
+  const strips = [];
+
+  for (const fm of fillModels) {
+    const fMin = fm.model.xMin;
+    const fMax = fm.model.xMax;
+    const holes = fm.assignedHoles || [];
+
+    if (holes.length === 0) {
+      const win = makeRegionWindow(fMin, fMax, 35.0, minWinAlpha);
+      strips.push({
+        a: fMin,
+        b: fMax,
+        winAlpha: win.winAlpha,
+        evalWin: (x) => win.eval(x),
+        evalUpperRel: (x) => fm.model.evalUpper(x) - y0Val,
+        evalLowerRel: (x) => fm.model.evalLower(x) - y0Val,
+        formatUpperRel: (fmt, dec) => formatContourExpr(fm.model, "u", fmt, dec, false),
+        formatLowerRel: (fmt, dec) => formatContourExpr(fm.model, "l", fmt, dec, false),
+      });
+      continue;
+    }
+
+    const rawBreaks = [fMin, fMax];
+    for (const hm of holes) {
+      const ha = Math.max(fMin, Math.min(fMax, hm.model.xMin));
+      const hb = Math.max(fMin, Math.min(fMax, hm.model.xMax));
+      rawBreaks.push(ha, hb);
+    }
+    rawBreaks.sort((a, b) => a - b);
+    const breaks = [rawBreaks[0]];
+    for (let i = 1; i < rawBreaks.length; i++) {
+      if (rawBreaks[i] - breaks[breaks.length - 1] > tol) {
+        breaks.push(rawBreaks[i]);
+      }
+    }
+    if (breaks[breaks.length - 1] < fMax - tol * 0.1) {
+      breaks[breaks.length - 1] = fMax;
+    }
+
+    for (let i = 0; i < breaks.length - 1; i++) {
+      const a = breaks[i];
+      const b = breaks[i + 1];
+      if (b - a <= tol) {
+        continue;
+      }
+      const xMid = 0.5 * (a + b);
+      const activeHoles = holes
+        .filter((hm) => hm.model.xMin - tol <= xMid && xMid <= hm.model.xMax + tol)
+        .sort((h1, h2) => {
+          const y1 = 0.5 * (h1.model.evalUpper(xMid) + h1.model.evalLower(xMid));
+          const y2 = 0.5 * (h2.model.evalUpper(xMid) + h2.model.evalLower(xMid));
+          return y2 - y1;
+        });
+
+      const win = makeRegionWindow(a, b, 35.0, minWinAlpha);
+      if (activeHoles.length === 0) {
+        strips.push({
+          a,
+          b,
+          winAlpha: win.winAlpha,
+          evalWin: (x) => win.eval(x),
+          evalUpperRel: (x) => fm.model.evalUpper(x) - y0Val,
+          evalLowerRel: (x) => fm.model.evalLower(x) - y0Val,
+          formatUpperRel: (fmt, dec) => formatContourExpr(fm.model, "u", fmt, dec, false),
+          formatLowerRel: (fmt, dec) => formatContourExpr(fm.model, "l", fmt, dec, false),
+        });
+        continue;
+      }
+
+      const candPairs = [];
+      candPairs.push({ uSrc: { model: fm.model, which: "u" }, lSrc: { model: activeHoles[0].model, which: "u" } });
+      for (let j = 0; j < activeHoles.length - 1; j++) {
+        candPairs.push({
+          uSrc: { model: activeHoles[j].model, which: "l" },
+          lSrc: { model: activeHoles[j + 1].model, which: "u" },
+        });
+      }
+      candPairs.push({
+        uSrc: { model: activeHoles[activeHoles.length - 1].model, which: "l" },
+        lSrc: { model: fm.model, which: "l" },
+      });
+
+      for (const pair of candPairs) {
+        const evalU =
+          pair.uSrc.which === "u"
+            ? (x) => pair.uSrc.model.evalUpper(x) - y0Val
+            : (x) => pair.uSrc.model.evalLower(x) - y0Val;
+        const evalL =
+          pair.lSrc.which === "u"
+            ? (x) => pair.lSrc.model.evalUpper(x) - y0Val
+            : (x) => pair.lSrc.model.evalLower(x) - y0Val;
+        if (evalU(xMid) <= evalL(xMid) + 1e-6) {
+          continue;
+        }
+        strips.push({
+          a,
+          b,
+          winAlpha: win.winAlpha,
+          evalWin: (x) => win.eval(x),
+          evalUpperRel: evalU,
+          evalLowerRel: evalL,
+          formatUpperRel: (fmt, dec) => formatContourExpr(pair.uSrc.model, pair.uSrc.which, fmt, dec, false),
+          formatLowerRel: (fmt, dec) => formatContourExpr(pair.lSrc.model, pair.lSrc.which, fmt, dec, false),
+        });
+      }
+    }
+  }
+
+  return strips;
+}
+
+export function buildMeshColoringModel(regionEntries, options = {}) {
+  if (!Array.isArray(regionEntries)) {
+    throw new Error("パーツ配列が不正です。");
+  }
+  const fills = regionEntries.filter((r) => r && r.kind !== "hole" && r.split);
+  const holes = regionEntries.filter((r) => r && r.kind === "hole" && r.split);
+  if (fills.length === 0) {
+    throw new Error("少なくとも1つの「塗り」パーツに仕切り線を引いてください。");
+  }
+
+  const {
+    sigma = null,
+    k = null,
+    y0 = 0,
+    useWindow = true,
+    omega = null,
+    beta = null,
+    ridge = undefined,
+  } = options;
+
+  if (fills.length === 1 && holes.length === 0) {
+    const base = buildColoringModel(fills[0].split, { sigma, k, y0, useWindow, ridge });
+    return {
+      ...base,
+      isMesh: false,
+      isImageMesh: false,
+      meshMode: "single",
+      omega: null,
+      beta: null,
+      fillModels: [{ id: fills[0].id ?? 1, name: fills[0].name ?? "塗り 1", kind: "fill", model: base }],
+      holeModels: [],
+    };
+  }
+
+  const y0Val = Number(y0);
+  if (!Number.isFinite(y0Val)) {
+    throw new Error("収束値 y₀ には数値を入力してください。");
+  }
+
+  let xMin = Infinity;
+  let xMax = -Infinity;
+  for (const r of [...fills, ...holes]) {
+    const rxMin = r.split.curveX[0];
+    const rxMax = r.split.curveX[r.split.curveX.length - 1];
+    if (rxMin < xMin) xMin = rxMin;
+    if (rxMax > xMax) xMax = rxMax;
+  }
+  const xSpan = Math.max(xMax - xMin, 1e-6);
+
+  let refSpan = xSpan;
+  if (holes.length > 0) {
+    const holeWidths = holes
+      .map((h) => Math.max(h.split.curveX[h.split.curveX.length - 1] - h.split.curveX[0], 1e-4))
+      .sort((a, b) => a - b);
+    const mid = holeWidths.length >> 1;
+    refSpan = holeWidths.length % 2 === 1 ? holeWidths[mid] : 0.5 * (holeWidths[mid - 1] + holeWidths[mid]);
+  } else {
+    const overlaps = [];
+    for (let i = 0; i < fills.length; i++) {
+      const a1 = fills[i].split.curveX[0];
+      const b1 = fills[i].split.curveX[fills[i].split.curveX.length - 1];
+      for (let j = i + 1; j < fills.length; j++) {
+        const a2 = fills[j].split.curveX[0];
+        const b2 = fills[j].split.curveX[fills[j].split.curveX.length - 1];
+        const ov = Math.min(b1, b2) - Math.max(a1, a2);
+        if (ov > 1e-4) {
+          overlaps.push(ov);
+        }
+      }
+    }
+    if (overlaps.length > 0) {
+      refSpan = Math.max(...overlaps);
+    }
+  }
+
+  const prelimK = k === null || k === undefined ? estimateK(xMin, xMax) : Number(k);
+  if (!Number.isFinite(prelimK) || prelimK <= 0) {
+    throw new Error("k は正の数値である必要があります。");
+  }
+
+  const betaVal = beta === null || beta === undefined ? DEFAULT_MESH_BETA : Number(beta);
+  if (!Number.isFinite(betaVal) || betaVal <= 0) {
+    throw new Error("β（切替の鋭さ）には正の数値を入力してください。");
+  }
+
+  const forceFillWindow = fills.length >= 2 || holes.length > 0 ? true : Boolean(useWindow);
+  const fillModels = fills.map((f, idx) => {
+    const m = buildColoringModel(f.split, {
+      sigma,
+      k: prelimK,
+      y0: y0Val,
+      useWindow: forceFillWindow,
+      ridge,
+    });
+    const regWin = makeRegionWindow(m.xMin, m.xMax, 35.0);
+    return {
+      id: f.id ?? idx + 1,
+      name: f.name ?? `塗り ${idx + 1}`,
+      kind: "fill",
+      model: m,
+      regWin,
+      assignedHoles: [],
+    };
+  });
+
+  const holeModels = holes.map((h, idx) => {
+    const m = buildColoringModel(h.split, {
+      sigma,
+      k: prelimK,
+      y0: y0Val,
+      useWindow: true,
+      ridge,
+    });
+    const holeWin = makeRegionWindow(m.xMin, m.xMax, 35.0);
+    return {
+      id: h.id ?? `hole-${idx + 1}`,
+      name: h.name ?? `穴 ${idx + 1}`,
+      kind: "hole",
+      model: m,
+      holeWin,
+    };
+  });
+
+  // 1 fill + x-disjoint holes -> compact 2-state tanh mesh
+  if (fillModels.length === 1 && !holesOverlapInX(holeModels)) {
+    const omegaVal = omega === null || omega === undefined ? estimateOmega(refSpan, xSpan, 12) : Number(omega);
+    if (!Number.isFinite(omegaVal) || omegaVal <= 0) {
+      throw new Error("ω（メッシュ切替）には正の数値を入力してください。");
+    }
+    const kVal =
+      k === null || k === undefined
+        ? Math.max(Number((12.0 * omegaVal).toFixed(2)), prelimK)
+        : prelimK;
+    const outer = fillModels[0].model;
+    const evalSwitch = (x) => 0.5 * (1.0 + Math.tanh(betaVal * Math.sin(omegaVal * x)));
+
+    const evalUpper = (x) => {
+      const uOut = outer.evalUpper(x);
+      let u = uOut;
+      const s = evalSwitch(x);
+      for (const hm of holeModels) {
+        const H = hm.holeWin.eval(x);
+        u -= H * (1.0 - s) * (uOut - hm.model.evalLower(x));
+      }
+      return u;
+    };
+    const evalLower = (x) => {
+      const lOut = outer.evalLower(x);
+      let l = lOut;
+      const s = evalSwitch(x);
+      for (const hm of holeModels) {
+        const H = hm.holeWin.eval(x);
+        l += H * s * (hm.model.evalUpper(x) - lOut);
+      }
+      return l;
+    };
+    const evalColoring = (x) => {
+      const u = evalUpper(x);
+      const l = evalLower(x);
+      return 0.5 * (u + l) + 0.5 * (u - l) * Math.sin(kVal * x);
+    };
+
+    return {
+      isMesh: true,
+      isImageMesh: false,
+      meshMode: "holes",
+      y0: y0Val,
+      sigma: outer.sigma,
+      adaptiveSigma: outer.adaptiveSigma,
+      k: kVal,
+      omega: omegaVal,
+      beta: betaVal,
+      useWindow: Boolean(useWindow),
+      xMin,
+      xMax,
+      fillModels,
+      holeModels,
+      evalUpper,
+      evalLower,
+      evalColoring,
+    };
+  }
+
+  // Height-guided triangle-wave scanline for stacked holes and/or multi-fill meshes
+  const strips = buildFillStripsWithHoles(fillModels, holeModels, xSpan, y0Val);
+  if (strips.length === 0) {
+    throw new Error("有効な塗り領域を構成できませんでした。パーツの配置を確認してください。");
+  }
+
+  const geom = analyzeStripGeometry(strips, xMin, xMax, y0Val, 200);
+  const heightScanBeta =
+    beta === null || beta === undefined ? computeAutoHeightScanBeta(geom) : betaVal;
+
+  let omegaVal;
+  if (omega === null || omega === undefined) {
+    const targetSlices = geom.effStack <= 2 ? 12 : Math.min(48, Math.max(18, geom.effStack * 8));
+    const omegaBase = estimateOmega(refSpan, xSpan, targetSlices);
+    const omegaDetail = geom.narrowWidth ? (Math.PI * 3.5) / geom.narrowWidth : omegaBase;
+    const omegaCap = (Math.PI * 240.0) / xSpan;
+    omegaVal = Number(Math.min(omegaCap, Math.max(omegaBase, omegaDetail)).toFixed(2));
+  } else {
+    omegaVal = Number(omega);
+  }
+  if (!Number.isFinite(omegaVal) || omegaVal <= 0) {
+    throw new Error("ω（メッシュ切替）には正の数値を入力してください。");
+  }
+
+  let kVal;
+  if (k === null || k === undefined) {
+    const kMult = geom.hasStack ? Math.max(14.0, Math.round(geom.effStack * 10.0)) : 14.0;
+    kVal = Math.max(Number((kMult * omegaVal).toFixed(2)), prelimK);
+  } else {
+    kVal = prelimK;
+  }
+
+  return buildHeightScanEngine(strips, {
+    y0Val,
+    omegaVal,
+    betaVal: heightScanBeta,
+    kVal,
+    xMin,
+    xMax,
+    useWindow,
+    isImageMesh: false,
+    fillModels,
+    holeModels,
+    sigma: fillModels[0].model.sigma,
+    adaptiveSigma: fillModels[0].model.adaptiveSigma,
+  });
+}
+
+function fitCellRbf(xs, ys, baseY, sigmas, ridge = 1e-4) {
+  const n = xs.length;
+  const kernel = Array.from({ length: n }, (_, i) =>
+    Array.from({ length: n }, (__, j) => {
+      const dx = xs[i] - xs[j];
+      const sj = sigmas[j];
+      const base = Math.exp(-(dx * dx) / (2.0 * sj * sj));
+      return i === j ? base + ridge : base;
+    }),
+  );
+  const rhs = ys.map((y) => y - baseY);
+  return solveLinearSystem(kernel, rhs);
+}
+
+export function extractMeshCellsFromMask(mask, width, height, options = {}) {
+  const w = Math.floor(Number(width));
+  const h = Math.floor(Number(height));
+  if (!mask || w <= 0 || h <= 0 || mask.length < w * h) {
+    throw new Error("画像マスクデータが不正です。");
+  }
+
+  let x0 = w;
+  let x1 = -1;
+  let y0Px = h;
+  let y1Px = -1;
+  for (let py = 0; py < h; py++) {
+    const rowOff = py * w;
+    for (let px = 0; px < w; px++) {
+      if (mask[rowOff + px]) {
+        if (px < x0) x0 = px;
+        if (px > x1) x1 = px;
+        if (py < y0Px) y0Px = py;
+        if (py > y1Px) y1Px = py;
+      }
+    }
+  }
+  if (x1 < x0 || y1Px < y0Px) {
+    throw new Error("塗られる領域が検出できませんでした。しきい値や白黒反転を調整してください。");
+  }
+
+  const {
+    targetWidth = 10.0,
+    colStep = null,
+    minRunPx = null,
+    maxPointsPerCell = null,
+    maxCells = Infinity,
+    ridge = 1e-4,
+    preserveFrame = false,
+  } = options;
+
+  const bboxW = x1 - x0 + 1;
+  const bboxH = y1Px - y0Px + 1;
+  const spanPx = preserveFrame ? Math.max(w - 1, h - 1, 1) : Math.max(bboxW, bboxH, 1);
+  const cxPx = preserveFrame ? 0.5 * (w - 1) : 0.5 * (x0 + x1);
+  const cyPx = preserveFrame ? 0.5 * (h - 1) : 0.5 * (y0Px + y1Px);
+
+  const targetW = Math.max(Number(targetWidth) || 10.0, 0.1);
+  const scale = targetW / spanPx;
+  const effectiveSpan = preserveFrame ? Math.max(Math.max(bboxW, bboxH) * scale, 0.2) : targetW;
+  const step = Math.max(1, Math.floor(colStep ?? Math.round(bboxW / 220)));
+  const minRun = Math.max(1, Math.floor(minRunPx ?? Math.round(spanPx * 0.004)));
+  const maxPts =
+    maxPointsPerCell === null || maxPointsPerCell === undefined
+      ? 32
+      : Math.max(2, Math.floor(Number(maxPointsPerCell)));
+  const cellLimit =
+    maxCells === null || maxCells === Infinity || Number(maxCells) <= 0
+      ? Infinity
+      : Math.max(1, Math.floor(Number(maxCells)));
+
+  const cols = [];
+  for (let px = x0; px <= x1; px += step) {
+    cols.push(px);
+  }
+  if (cols[cols.length - 1] !== x1) {
+    cols.push(x1);
+  }
+
+  const jumpTol = effectiveSpan * 0.045;
+  const minWidthMath = effectiveSpan * 0.0025;
+  let active = [];
+  const finished = [];
+
+  for (const px of cols) {
+    const xVal = (px - cxPx) * scale;
+    const runs = [];
+    let py = y0Px;
+    while (py <= y1Px) {
+      while (py <= y1Px && !mask[py * w + px]) {
+        py++;
+      }
+      if (py > y1Px) break;
+      const runStart = py;
+      while (py <= y1Px && mask[py * w + px]) {
+        py++;
+      }
+      const runEnd = py;
+      if (runEnd - runStart >= minRun) {
+        const uVal = (cyPx - runStart) * scale;
+        const lVal = (cyPx - (runEnd - 1)) * scale;
+        runs.push([lVal, uVal]);
+      }
+    }
+
+    const pairs = [];
+    for (let ci = 0; ci < active.length; ci++) {
+      const cell = active[ci];
+      const cl = cell.lastL;
+      const cu = cell.lastU;
+      const hOld = Math.max(cu - cl, targetW * 0.004);
+      for (let ri = 0; ri < runs.length; ri++) {
+        const [rl, ru] = runs[ri];
+        const ov = Math.min(cu, ru) - Math.max(cl, rl);
+        if (ov <= 0) continue;
+        const hNew = Math.max(ru - rl, targetW * 0.004);
+        const ratio = Math.max(hOld / hNew, hNew / hOld);
+        if (ratio < 1.75 && Math.abs(cu - ru) < jumpTol && Math.abs(cl - rl) < jumpTol) {
+          pairs.push({ score: ov / Math.max(hOld, hNew), ci, ri });
+        }
+      }
+    }
+
+    pairs.sort((a, b) => b.score - a.score);
+    const usedC = new Set();
+    const usedR = new Set();
+    const cToR = new Map();
+    for (const p of pairs) {
+      if (!usedC.has(p.ci) && !usedR.has(p.ri)) {
+        usedC.add(p.ci);
+        usedR.add(p.ri);
+        cToR.set(p.ci, p.ri);
+      }
+    }
+
+    const nextActive = [];
+    for (let ci = 0; ci < active.length; ci++) {
+      const cell = active[ci];
+      if (cToR.has(ci)) {
+        const [rl, ru] = runs[cToR.get(ci)];
+        cell.xs.push(xVal);
+        cell.ls.push(rl);
+        cell.us.push(ru);
+        cell.lastL = rl;
+        cell.lastU = ru;
+        nextActive.push(cell);
+      } else {
+        finished.push(cell);
+      }
+    }
+
+    for (let ri = 0; ri < runs.length; ri++) {
+      if (!usedR.has(ri)) {
+        const [rl, ru] = runs[ri];
+        nextActive.push({
+          xs: [xVal],
+          ls: [rl],
+          us: [ru],
+          lastL: rl,
+          lastU: ru,
+        });
+      }
+    }
+    active = nextActive;
+  }
+  finished.push(...active);
+
+  let valid = finished.filter((c) => c.xs.length >= 2 && c.xs[c.xs.length - 1] - c.xs[0] >= minWidthMath);
+  if (valid.length === 0) {
+    throw new Error("有効な塗り領域が抽出できませんでした。しきい値を調整してください。");
+  }
+
+  let droppedCells = 0;
+  if (valid.length > cellLimit) {
+    droppedCells = valid.length - cellLimit;
+    valid = valid
+      .map((c) => ({ cell: c, area: computeCellArea(c) }))
+      .sort((a, b) => b.area - a.area)
+      .slice(0, cellLimit)
+      .map((item) => item.cell);
+  }
+
+  const fitted = fitExtractedCells(valid, maxPts, effectiveSpan, ridge);
+  return {
+    cells: fitted.cells,
+    stats: {
+      ...fitted.stats,
+      droppedCells,
+      maskBounds: {
+        xMin: (0 - cxPx) * scale,
+        xMax: (w - 1 - cxPx) * scale,
+        yMin: (cyPx - (h - 1)) * scale,
+        yMax: (cyPx - 0) * scale,
+      },
+    },
+  };
+}
+
+function computeCellArea(c) {
+  let area = 0;
+  for (let i = 0; i < c.xs.length - 1; i++) {
+    const h0 = Math.max(c.us[i] - c.ls[i], 0);
+    const h1 = Math.max(c.us[i + 1] - c.ls[i + 1], 0);
+    area += 0.5 * (h0 + h1) * (c.xs[i + 1] - c.xs[i]);
+  }
+  return area;
+}
+
+function selectAdaptiveCellIndices(xs, us, ls, targetW, maxPtsCap) {
+  const m = xs.length;
+  const limit = Math.min(m, Math.max(2, Math.floor(maxPtsCap)));
+  if (m <= 2) {
+    return m === 2 ? [0, 1] : [0];
+  }
+  const minBase = Math.min(10, limit);
+  if (m <= minBase) {
+    const all = [];
+    for (let i = 0; i < m; i++) all.push(i);
+    return all;
+  }
+
+  const selected = [];
+  const seen = new Set();
+  for (let kIdx = 0; kIdx < minBase; kIdx++) {
+    const idx = Math.round((kIdx * (m - 1)) / (minBase - 1));
+    if (!seen.has(idx)) {
+      seen.add(idx);
+      selected.push(idx);
+    }
+  }
+
+  let uMin = Infinity;
+  let uMax = -Infinity;
+  let lMin = Infinity;
+  let lMax = -Infinity;
+  for (let i = 0; i < m; i++) {
+    if (us[i] < uMin) uMin = us[i];
+    if (us[i] > uMax) uMax = us[i];
+    if (ls[i] < lMin) lMin = ls[i];
+    if (ls[i] > lMax) lMax = ls[i];
+  }
+
+  const yRange = Math.max(uMax - uMin, lMax - lMin);
+  const errTol = Math.max(targetW * 0.0045, 0.012);
+  if (yRange <= errTol * 0.6) {
+    return selected;
+  }
+
+  // 1) Curvature / RDP greedy pass: subdivide intervals exceeding errTol
+  while (selected.length < limit) {
+    let bestErr = -1;
+    let bestIdx = -1;
+    let bestInsertAfter = -1;
+
+    for (let s = 0; s < selected.length - 1; s++) {
+      const i0 = selected[s];
+      const i1 = selected[s + 1];
+      if (i1 - i0 <= 1) continue;
+      const x0 = xs[i0];
+      const dx = xs[i1] - x0;
+      const u0 = us[i0];
+      const du = us[i1] - u0;
+      const l0 = ls[i0];
+      const dl = ls[i1] - l0;
+
+      for (let i = i0 + 1; i < i1; i++) {
+        const t = dx > 1e-12 ? (xs[i] - x0) / dx : (i - i0) / (i1 - i0);
+        const uErr = Math.abs(us[i] - (u0 + du * t));
+        const lErr = Math.abs(ls[i] - (l0 + dl * t));
+        const err = Math.max(uErr, lErr);
+        if (err > bestErr) {
+          bestErr = err;
+          bestIdx = i;
+          bestInsertAfter = s;
+        }
+      }
+    }
+
+    if (bestErr <= errTol || bestIdx < 0) {
+      break;
+    }
+    selected.splice(bestInsertAfter + 1, 0, bestIdx);
+  }
+
+  // 2) Slope / RBF anti-sag pass: subdivide long steep monotonic ramps
+  const maxStepRise = Math.max(targetW * 0.04, 0.08);
+  while (selected.length < limit) {
+    let bestRise = -1;
+    let bestInsertAfter = -1;
+    let bestMidIdx = -1;
+
+    for (let s = 0; s < selected.length - 1; s++) {
+      const i0 = selected[s];
+      const i1 = selected[s + 1];
+      if (i1 - i0 <= 1) continue;
+      const rise = Math.max(Math.abs(us[i1] - us[i0]), Math.abs(ls[i1] - ls[i0]));
+      if (rise > bestRise) {
+        bestRise = rise;
+        bestInsertAfter = s;
+        const targetX = 0.5 * (xs[i0] + xs[i1]);
+        let midIdx = i0 + 1;
+        let midDist = Infinity;
+        for (let i = i0 + 1; i < i1; i++) {
+          const dist = Math.abs(xs[i] - targetX);
+          if (dist < midDist) {
+            midDist = dist;
+            midIdx = i;
+          }
+        }
+        bestMidIdx = midIdx;
+      }
+    }
+
+    if (bestRise <= maxStepRise || bestMidIdx < 0) {
+      break;
+    }
+    selected.splice(bestInsertAfter + 1, 0, bestMidIdx);
+  }
+
+  return selected;
+}
+
+function fitExtractedCells(validCells, maxPts, targetW, ridge, extraMapper = null) {
+  validCells.sort((a, b) => a.xs[0] - b.xs[0]);
+
+  const alphaScale = 10.0 / targetW;
+  const minSigmaFloor = 0.015 * (targetW / 10.0);
+  let totalGaussians = 0;
+  let xMin = Infinity;
+  let xMax = -Infinity;
+  let yMin = Infinity;
+  let yMax = -Infinity;
+
+  const cells = validCells.map((c) => {
+    const indices = selectAdaptiveCellIndices(c.xs, c.us, c.ls, targetW, maxPts);
+
+    const dXs = indices.map((i) => c.xs[i]);
+    const dLs = indices.map((i) => c.ls[i]);
+    const dUs = indices.map((i) => c.us[i]);
+    const cSpan = Math.max(dXs[dXs.length - 1] - dXs[0], 0.02 * (targetW / 10.0));
+    const minS = Math.max(cSpan * 0.015, minSigmaFloor);
+    const sigmas = dXs.map((xv, j) => {
+      if (dXs.length <= 1) return Math.max(cSpan * 0.5, minS);
+      const dl = j > 0 ? xv - dXs[j - 1] : dXs[1] - dXs[0];
+      const dr = j < dXs.length - 1 ? dXs[j + 1] - xv : dXs[dXs.length - 1] - dXs[dXs.length - 2];
+      return Math.max(0.95 * 0.5 * (dl + dr), minS);
+    });
+
+    const u0 = dUs.reduce((acc, v) => acc + v, 0) / dUs.length;
+    const l0 = dLs.reduce((acc, v) => acc + v, 0) / dLs.length;
+    const wu = fitCellRbf(dXs, dUs, u0, sigmas, ridge);
+    const wl = fitCellRbf(dXs, dLs, l0, sigmas, ridge);
+    const a = dXs[0];
+    const b = dXs[dXs.length - 1];
+    const winAlpha = Math.max(
+      200.0 * alphaScale,
+      Math.min(340.0 * alphaScale, 28.0 / Math.max(cSpan, 0.04 * (targetW / 10.0))),
+    );
+
+    if (a < xMin) xMin = a;
+    if (b > xMax) xMax = b;
+    for (const v of dLs) if (v < yMin) yMin = v;
+    for (const v of dUs) if (v > yMax) yMax = v;
+    totalGaussians += 2 * dXs.length;
+
+    const base = {
+      a,
+      b,
+      winAlpha,
+      u0,
+      l0,
+      xs: dXs,
+      sigmas,
+      wu,
+      wl,
+    };
+    return extraMapper ? extraMapper(base, c) : base;
+  });
+
+  return {
+    cells,
+    stats: {
+      cellCount: cells.length,
+      gaussianCount: totalGaussians,
+      xMin,
+      xMax,
+      yMin,
+      yMax,
+    },
+  };
+}
+
+export function transformExtractedCells(extracted, options = {}) {
+  if (!extracted || !Array.isArray(extracted.cells) || !extracted.stats) {
+    throw new Error("変換対象のセルデータが不正です。");
+  }
+
+  const st = extracted.stats;
+  const origW = Math.max(Number(st.xMax) - Number(st.xMin), 0);
+  const origH = Math.max(Number(st.yMax) - Number(st.yMin), 0);
+  const origCx = 0.5 * (Number(st.xMin) + Number(st.xMax));
+  const origCy = 0.5 * (Number(st.yMin) + Number(st.yMax));
+
+  const {
+    centerX = null,
+    centerY = null,
+    width = null,
+    height = null,
+    keepAspect = true,
+  } = options;
+
+  const hasW = width !== null && width !== undefined;
+  const hasH = height !== null && height !== undefined;
+  const reqW = hasW ? Number(width) : null;
+  const reqH = hasH ? Number(height) : null;
+  if ((hasW && (!Number.isFinite(reqW) || reqW <= 0)) || (hasH && (!Number.isFinite(reqH) || reqH <= 0))) {
+    throw new Error("サイズ（幅・高さ）には 0 より大きい数値を入力してください。");
+  }
+
+  let scaleX = 1;
+  let scaleY = 1;
+  if (hasW && hasH) {
+    scaleX = origW > 1e-12 ? reqW / origW : 1;
+    scaleY = origH > 1e-12 ? reqH / origH : 1;
+  } else if (hasW) {
+    scaleX = origW > 1e-12 ? reqW / origW : 1;
+    scaleY = keepAspect ? scaleX : 1;
+  } else if (hasH) {
+    scaleY = origH > 1e-12 ? reqH / origH : 1;
+    scaleX = keepAspect ? scaleY : 1;
+  }
+
+  const targetCx = centerX !== null && centerX !== undefined ? Number(centerX) : origCx;
+  const targetCy = centerY !== null && centerY !== undefined ? Number(centerY) : origCy;
+  if (!Number.isFinite(targetCx) || !Number.isFinite(targetCy)) {
+    throw new Error("位置（x, y）には数値を入力してください。");
+  }
+
+  const tx = (x) => targetCx + (x - origCx) * scaleX;
+  const ty = (y) => targetCy + (y - origCy) * scaleY;
+
+  const cells = extracted.cells.map((c) => ({
+    ...c,
+    a: tx(c.a),
+    b: tx(c.b),
+    winAlpha: c.winAlpha / scaleX,
+    u0: ty(c.u0),
+    l0: ty(c.l0),
+    xs: c.xs.map(tx),
+    sigmas: c.sigmas.map((s) => s * scaleX),
+    wu: c.wu.map((w) => w * scaleY),
+    wl: c.wl.map((w) => w * scaleY),
+  }));
+
+  const stats = {
+    ...st,
+    xMin: tx(st.xMin),
+    xMax: tx(st.xMax),
+    yMin: ty(st.yMin),
+    yMax: ty(st.yMax),
+  };
+  if (st.maskBounds) {
+    stats.maskBounds = {
+      xMin: tx(st.maskBounds.xMin),
+      xMax: tx(st.maskBounds.xMax),
+      yMin: ty(st.maskBounds.yMin),
+      yMax: ty(st.maskBounds.yMax),
+    };
+  }
+
+  return {
+    cells,
+    stats,
+    scaleX,
+    scaleY,
+    centerX: targetCx,
+    centerY: targetCy,
+  };
+}
+
+function formatImageContourRel(xs, weights, sigmas, offsetRel, fmt, decimals) {
+  const sumExpr = formatGaussianSum(xs, weights, sigmas, fmt, decimals);
+  const factor = 10 ** decimals;
+  const offRounded = Math.round(Number(offsetRel) * factor) / factor;
+  const includeOff = Math.abs(offRounded) >= 0.5 * (10 ** -decimals);
+  const offStr = fmtNum(offRounded, decimals);
+
+  if (sumExpr === "0") {
+    return includeOff ? offStr : "0";
+  }
+  if (!includeOff) {
+    return sumExpr;
+  }
+  if (sumExpr.startsWith("-")) {
+    return `${offStr} - ${sumExpr.slice(1)}`;
+  }
+  return `${offStr} + ${sumExpr}`;
+}
+
+export function buildImageMeshColoringModel(cells, options = {}) {
+  if (!Array.isArray(cells) || cells.length === 0) {
+    throw new Error("画像セルデータが空です。");
+  }
+
+  const { k = null, y0 = 0, omega = null, beta = null } = options;
+  const y0Val = Number(y0);
+  if (!Number.isFinite(y0Val)) {
+    throw new Error("収束値 y₀ には数値を入力してください。");
+  }
+
+  let xMin = Infinity;
+  let xMax = -Infinity;
+  const allSigmas = [];
+  const strips = cells.map((c) => {
+    if (c.a < xMin) xMin = c.a;
+    if (c.b > xMax) xMax = c.b;
+    for (const s of c.sigmas) allSigmas.push(s);
+    const u0Rel = c.u0 - y0Val;
+    const l0Rel = c.l0 - y0Val;
+    const winA = c.a;
+    const winB = c.b;
+    const winAlpha = c.winAlpha;
+    return {
+      a: winA,
+      b: winB,
+      winAlpha,
+      evalWin: (x) => stableSigmoid(winAlpha * (x - winA)) * stableSigmoid(-winAlpha * (x - winB)),
+      evalUpperRel: (x) => u0Rel + evalGaussianSum(x, c.xs, c.wu, c.sigmas),
+      evalLowerRel: (x) => l0Rel + evalGaussianSum(x, c.xs, c.wl, c.sigmas),
+      formatUpperRel: (fmt, dec) => formatImageContourRel(c.xs, c.wu, c.sigmas, u0Rel, fmt, dec),
+      formatLowerRel: (fmt, dec) => formatImageContourRel(c.xs, c.wl, c.sigmas, l0Rel, fmt, dec),
+    };
+  });
+
+  const xSpan = Math.max(xMax - xMin, 1e-6);
+  const geom = analyzeStripGeometry(strips, xMin, xMax, y0Val, 240);
+
+  let betaVal;
+  if (beta === null || beta === undefined) {
+    betaVal = computeAutoHeightScanBeta(geom);
+  } else {
+    betaVal = Number(beta);
+    if (!Number.isFinite(betaVal) || betaVal <= 0) {
+      throw new Error("β（切替の鋭さ）には正の数値を入力してください。");
+    }
+  }
+
+  let omegaVal;
+  if (omega === null || omega === undefined) {
+    const omegaMin = (Math.PI * 36.0) / xSpan;
+    const omegaMax = (Math.PI * 320.0) / xSpan;
+    if (!geom.hasStack) {
+      omegaVal = Number(Math.max(4.0, Math.min(24.0, omegaMin)).toFixed(2));
+    } else {
+      const omegaGlobal = (Math.PI * Math.max(42.0, geom.effStack * 12.0)) / xSpan;
+      const omegaDetail = geom.narrowWidth ? (Math.PI * 4.0) / geom.narrowWidth : omegaGlobal;
+      const autoOmega = Math.max(omegaMin, Math.min(omegaMax, Math.max(omegaGlobal, omegaDetail)));
+      omegaVal = Number(autoOmega.toFixed(2));
+    }
+  } else {
+    omegaVal = Number(omega);
+    if (!Number.isFinite(omegaVal) || omegaVal <= 0) {
+      throw new Error("ω（メッシュ切替）には正の数値を入力してください。");
+    }
+  }
+
+  let kVal;
+  if (k === null || k === undefined) {
+    const kMult = geom.hasStack ? Math.max(16.0, Math.round(geom.effStack * 10.0)) : 16.0;
+    const cycles = Math.max(180.0, Math.min(20000.0, omegaVal * kMult));
+    kVal = Number(cycles.toFixed(1));
+  } else {
+    kVal = Number(k);
+    if (!Number.isFinite(kVal) || kVal <= 0) {
+      throw new Error("k は正の数値である必要があります。");
+    }
+  }
+
+  return buildHeightScanEngine(strips, {
+    y0Val,
+    omegaVal,
+    betaVal,
+    kVal,
+    xMin,
+    xMax,
+    useWindow: true,
+    isImageMesh: true,
+    fillModels: [],
+    holeModels: [],
+    sigma: Number(medianValue(allSigmas, 0.25).toFixed(4)),
+    adaptiveSigma: true,
+  });
+}
+
+function formatWindowExpr(winA, winB, winAlpha, fmt, decimals) {
+  const alphaStr = fmtPositiveDenom(winAlpha, decimals);
+  const shiftA = formatLinearShift("x", winA, decimals);
+  const shiftB = formatLinearShift("x", winB, decimals);
+  const argA = shiftA === "x" ? "x" : `(${shiftA})`;
+  const argB = shiftB === "x" ? "x" : `(${shiftB})`;
+
+  if (fmt === "desmos") {
+    return `\\frac{1}{\\left(1+e^{-${alphaStr}${argA}}\\right)\\left(1+e^{${alphaStr}${argB}}\\right)}`;
+  }
+  if (fmt === "text") {
+    return `(1/((1+e^(-${alphaStr}*${argA}))*(1+e^(${alphaStr}*${argB}))))`;
+  }
+  return `(1 / ((1 + np.exp(-${alphaStr}*${argA})) * (1 + np.exp(${alphaStr}*${argB}))))`;
+}
+
+function formatContourExpr(subModel, which, fmt, decimals, includeY0Outside = true) {
+  const sigmas =
+    which === "u"
+      ? subModel.upperSigmas || subModel.upperX.map(() => subModel.sigma)
+      : subModel.lowerSigmas || subModel.lowerX.map(() => subModel.sigma);
+  const xs = which === "u" ? subModel.upperX : subModel.lowerX;
+  const weights = which === "u" ? subModel.upperWeights : subModel.lowerWeights;
+  const sumExpr = formatGaussianSum(xs, weights, sigmas, fmt, decimals);
+
+  const factor = 10 ** decimals;
+  const y0Rounded = Math.round(Number(subModel.y0) * factor) / factor;
+  const includeY0 = includeY0Outside && Math.abs(y0Rounded) >= 10 ** -decimals;
+  const y0Str = fmtNum(y0Rounded, decimals);
+
+  if (sumExpr === "0") {
+    return includeY0 ? y0Str : "0";
+  }
+
+  let body = sumExpr;
+  if (subModel.useWindow) {
+    const winExpr = formatWindowExpr(subModel.winA, subModel.winB, subModel.winAlpha, fmt, decimals);
+    if (fmt === "desmos") {
+      body = `${winExpr}\\left(${sumExpr}\\right)`;
+    } else if (fmt === "text") {
+      body = `${winExpr}*(${sumExpr})`;
+    } else {
+      body = `${winExpr} * (${sumExpr})`;
+    }
+  }
+
+  if (!includeY0) {
+    return body;
+  }
+  if (body.startsWith("-")) {
+    return `${y0Str} - ${body.slice(1)}`;
+  }
+  return `${y0Str} + ${body}`;
+}
+
+function formatSwitchExpr(omega, beta, fmt, decimals) {
+  const wStr = fmtNum(omega, decimals);
+  const bStr = fmtNum(beta, decimals);
+  if (fmt === "desmos") {
+    return `\\frac{1+\\tanh(${bStr}\\sin(${wStr}x))}{2}`;
+  }
+  if (fmt === "text") {
+    return `((1+tanh(${bStr}*sin(${wStr}*x)))/2)`;
+  }
+  return `((1 + np.tanh(${bStr}*np.sin(${wStr}*x)))/2)`;
+}
+
+function formatMulExpr(a, b, fmt) {
+  if (fmt === "desmos") {
+    return `${a}${b}`;
+  }
+  if (fmt === "text") {
+    return `${a}*${b}`;
+  }
+  return `${a} * ${b}`;
+}
+
+function wrapParens(expr, fmt) {
+  return fmt === "desmos" ? `\\left(${expr}\\right)` : `(${expr})`;
+}
+
+function formatSubSumExpr(terms, fmt) {
+  if (terms.length === 1) {
+    return terms[0];
+  }
+  return terms.join(fmt === "text" ? "+" : " + ");
+}
+
+function formatEffectiveFillExprs(fm, assignedHoles, switchExpr, fmt, decimals, includeY0) {
+  const uOut = formatContourExpr(fm.model, "u", fmt, decimals, includeY0);
+  const lOut = formatContourExpr(fm.model, "l", fmt, decimals, includeY0);
+  if (assignedHoles.length === 0) {
+    return { uExpr: uOut, lExpr: lOut };
+  }
+
+  const oneMinusS = wrapParens(`1-${switchExpr}`, fmt);
+  const sParen = switchExpr;
+  const uDiffTerms = [];
+  const lDiffTerms = [];
+
+  for (const hm of assignedHoles) {
+    const hwExpr = formatWindowExpr(hm.holeWin.winA, hm.holeWin.winB, hm.holeWin.winAlpha, fmt, decimals);
+    const lHole = formatContourExpr(hm.model, "l", fmt, decimals, includeY0);
+    const uHole = formatContourExpr(hm.model, "u", fmt, decimals, includeY0);
+
+    const uDiff = wrapParens(`${uOut} - ${wrapParens(lHole, fmt)}`, fmt);
+    const lDiff = wrapParens(`${uHole} - ${wrapParens(lOut, fmt)}`, fmt);
+
+    uDiffTerms.push(formatMulExpr(formatMulExpr(hwExpr, oneMinusS, fmt), uDiff, fmt));
+    lDiffTerms.push(formatMulExpr(formatMulExpr(hwExpr, sParen, fmt), lDiff, fmt));
+  }
+
+  const uExpr = `${uOut} - ${formatSubSumExpr(uDiffTerms, fmt)}`;
+  const lExpr = `${lOut} + ${formatSubSumExpr(lDiffTerms, fmt)}`;
+  return { uExpr, lExpr };
+}
+
+export function formatMeshFormula(model, fmt = "desmos", decimals = 4, target = "f") {
+  if (fmt !== "desmos" && fmt !== "text" && fmt !== "python") {
+    throw new Error(`未対応の出力形式です: ${fmt}`);
+  }
+  if (target !== "f" && target !== "u" && target !== "l") {
+    throw new Error(`未対応の対象関数です: ${target}`);
+  }
+  if (!model || !model.isMesh) {
+    return formatFormula(model, fmt, decimals, target);
+  }
+
+  let uEffExpr;
+  let lEffExpr;
+
+  if (model.meshMode === "holes") {
+    const switchExpr = formatSwitchExpr(model.omega, model.beta, fmt, decimals);
+    ({ uExpr: uEffExpr, lExpr: lEffExpr } = formatEffectiveFillExprs(
+      model.fillModels[0],
+      model.holeModels,
+      switchExpr,
+      fmt,
+      decimals,
+      true,
+    ));
+  } else if (model.meshMode === "height-scan") {
+    const factor = 10 ** decimals;
+    const wStr = fmtNum(model.omega, decimals);
+    const yTopRelRounded = Math.round(Number(model.yTopRel) * factor) / factor;
+    const yTopRelStr = fmtNum(yTopRelRounded, decimals);
+    const ySpanStr = fmtPositiveDenom(model.ySpan, decimals);
+    const csStr = fmtPositiveDenom(model.scaleCs, decimals);
+
+    let triExpr;
+    if (fmt === "desmos") {
+      triExpr = `\\frac{\\arccos\\left(\\cos\\left(${wStr}x\\right)\\right)}{\\pi}`;
+    } else if (fmt === "text") {
+      triExpr = `(arccos(cos(${wStr}*x))/pi)`;
+    } else {
+      triExpr = `(np.arccos(np.cos(${wStr}*x))/np.pi)`;
+    }
+
+    const spanTerm = ySpanStr === "1" ? triExpr : formatMulExpr(ySpanStr, triExpr, fmt);
+    const yScanExpr =
+      Math.abs(yTopRelRounded) < 0.5 * (10 ** -decimals) ? `-${spanTerm}` : `${yTopRelStr} - ${spanTerm}`;
+    const yScanParen = wrapParens(yScanExpr, fmt);
+
+    const qTerms = [];
+    const q2Terms = [];
+    const uNumTerms = [];
+    const lNumTerms = [];
+    const mNumTerms = [];
+    const aNumTerms = [];
+
+    for (const s of model.strips) {
+      const winExpr = formatWindowExpr(s.a, s.b, s.winAlpha, fmt, decimals);
+      const uRelExpr = s.formatUpperRel(fmt, decimals);
+      const lRelExpr = s.formatLowerRel(fmt, decimals);
+      const lRelSafe = lRelExpr.startsWith("-") ? wrapParens(lRelExpr, fmt) : lRelExpr;
+      const lRelSubParen = wrapParens(lRelExpr, fmt);
+
+      let ycRelExpr;
+      let halfAmpExpr;
+      if (uRelExpr === "0" && lRelExpr === "0") {
+        ycRelExpr = "0";
+        halfAmpExpr = "0";
+      } else if (fmt === "desmos") {
+        ycRelExpr = `0.5\\left(${uRelExpr} + ${lRelSafe}\\right)`;
+        halfAmpExpr = `0.5\\left(${uRelExpr} - ${lRelSubParen}\\right)`;
+      } else {
+        ycRelExpr = `0.5*(${uRelExpr} + ${lRelSafe})`;
+        halfAmpExpr = `0.5*(${uRelExpr} - ${lRelSubParen})`;
+      }
+
+      const dExpr = formatMulExpr(csStr, wrapParens(`${ycRelExpr} - ${yScanParen}`, fmt), fmt);
+      let qExpr;
+      let q2Expr;
+      if (fmt === "desmos") {
+        qExpr = `\\frac{${winExpr}}{\\left(1+\\left(${dExpr}\\right)^{2}\\right)^{${HEIGHT_SCAN_POWER}}}`;
+        q2Expr = `\\left(${qExpr}\\right)^{2}`;
+      } else if (fmt === "text") {
+        qExpr = `(${winExpr}/((1+(${dExpr})^2)^${HEIGHT_SCAN_POWER}))`;
+        q2Expr = `(${qExpr})^2`;
+      } else {
+        qExpr = `(${winExpr}/((1+(${dExpr})**2)**${HEIGHT_SCAN_POWER}))`;
+        q2Expr = `(${qExpr})**2`;
+      }
+
+      qTerms.push(qExpr);
+      q2Terms.push(q2Expr);
+      uNumTerms.push(formatMulExpr(qExpr, wrapParens(uRelExpr, fmt), fmt));
+      lNumTerms.push(formatMulExpr(qExpr, wrapParens(lRelExpr, fmt), fmt));
+      mNumTerms.push(formatMulExpr(qExpr, wrapParens(ycRelExpr, fmt), fmt));
+      aNumTerms.push(formatMulExpr(qExpr, wrapParens(halfAmpExpr, fmt), fmt));
+    }
+
+    const joiner = fmt === "text" ? "+" : " + ";
+    const qDenom = `${qTerms.join(joiner)} + ${model.deltaStr || HEIGHT_SCAN_DELTA_STR}`;
+    const y0Rounded = Math.round(Number(model.y0) * factor) / factor;
+    const includeY0 = Math.abs(y0Rounded) >= 10 ** -decimals;
+    const y0Prefix = includeY0 ? `${fmtNum(y0Rounded, decimals)} + ` : "";
+
+    const uNum = uNumTerms.join(joiner);
+    const lNum = lNumTerms.join(joiner);
+
+    if (fmt === "desmos") {
+      uEffExpr = `${y0Prefix}\\frac{${uNum}}{${qDenom}}`;
+      lEffExpr = `${y0Prefix}\\frac{${lNum}}{${qDenom}}`;
+    } else {
+      uEffExpr = `${y0Prefix}(${uNum})/(${qDenom})`;
+      lEffExpr = `${y0Prefix}(${lNum})/(${qDenom})`;
+    }
+
+    if (target === "f") {
+      const mNum = mNumTerms.join(joiner);
+      const aNum = aNumTerms.join(joiner);
+      const q2Sum = q2Terms.join(joiner);
+      const pPow = model.purityPower || HEIGHT_SCAN_PURITY_POWER;
+      const kStr = fmtNum(model.k, decimals);
+
+      let purityDampExpr;
+      if (fmt === "desmos") {
+        purityDampExpr = `\\left(\\frac{${q2Sum}}{\\left(${qDenom}\\right)^{2}}\\right)^{${pPow}}`;
+        return `y = ${y0Prefix}\\frac{${mNum} + \\left(${aNum}\\right)${purityDampExpr}\\sin(${kStr}x)}{${qDenom}}`;
+      }
+      if (fmt === "text") {
+        purityDampExpr = `(((${q2Sum})/((${qDenom})^2))^${pPow})`;
+        return `y = ${y0Prefix}((${mNum}) + (${aNum})*${purityDampExpr}*sin(${kStr}*x))/(${qDenom})`;
+      }
+      purityDampExpr = `(((${q2Sum})/((${qDenom})**2))**${pPow})`;
+      return `y = ${y0Prefix}((${mNum}) + (${aNum}) * ${purityDampExpr} * np.sin(${kStr}*x)) / (${qDenom})`;
+    }
+  } else {
+    throw new Error(`未対応のメッシュモードです: ${model.meshMode}`);
+  }
+
+  if (target === "u") {
+    return `y = ${uEffExpr}`;
+  }
+  if (target === "l") {
+    return `y = ${lEffExpr}`;
+  }
+
+  const kStr = fmtNum(model.k, decimals);
+  if (fmt === "desmos") {
+    return `y = \\frac{1+\\sin(${kStr}x)}{2}\\left(${uEffExpr}\\right) + \\frac{1-\\sin(${kStr}x)}{2}\\left(${lEffExpr}\\right)`;
+  }
+  if (fmt === "text") {
+    return `y = ((1+sin(${kStr}*x))/2)*(${uEffExpr}) + ((1-sin(${kStr}*x))/2)*(${lEffExpr})`;
+  }
+  return `y = ((1 + np.sin(${kStr}*x))/2) * (${uEffExpr}) + ((1 - np.sin(${kStr}*x))/2) * (${lEffExpr})`;
+}

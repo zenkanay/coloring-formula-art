@@ -1,103 +1,163 @@
 import {
-  buildColoringModel,
+  buildImageMeshColoringModel,
   createHistory,
-  estimateK,
-  findExtremeIndices,
-  formatFormula,
-  getPointsCenter,
-  getPointsSize,
-  movePointsCenterTo,
-  parsePointsText,
-  resizePointsTo,
-  scalePoints,
-  shiftPoints,
-  splitPointsByCurve,
+  extractMeshCellsFromMask,
+  formatMeshFormula,
+  transformExtractedCells,
 } from "./core.js";
 
-const canvas = document.getElementById("plot-canvas");
-const canvasWrap = document.getElementById("canvas-wrap");
-const plotLegend = document.getElementById("plot-legend");
-const ctx = canvas.getContext("2d");
+const DEFAULT_CANVAS_W = 10.0;
+const DEFAULT_CANVAS_H = 10.0;
+const PAINT_BASE_DIM = 320;
+const PAINT_MAX_DIM = 512;
+const PAINT_MIN_DIM = 32;
+const PAINT_PX_PER_UNIT = 32;
+const PLOT_PAD = { left: 52, right: 18, top: 18, bottom: 34 };
 
+function computePaintPixelSize(frameW, frameH) {
+  const w = Math.max(Number(frameW) || DEFAULT_CANVAS_W, 1e-6);
+  const h = Math.max(Number(frameH) || DEFAULT_CANVAS_H, 1e-6);
+  const maxSpan = Math.max(w, h);
+  const targetMax = Math.max(
+    PAINT_BASE_DIM,
+    Math.min(PAINT_MAX_DIM, Math.round(maxSpan * PAINT_PX_PER_UNIT)),
+  );
+  const pxPerUnit = targetMax / maxSpan;
+  return {
+    width: Math.max(PAINT_MIN_DIM, Math.min(PAINT_MAX_DIM, Math.round(w * pxPerUnit))),
+    height: Math.max(PAINT_MIN_DIM, Math.min(PAINT_MAX_DIM, Math.round(h * pxPerUnit))),
+  };
+}
+
+const plotCanvas = document.getElementById("plot-canvas");
+const plotCtx = plotCanvas.getContext("2d");
+const paintOverlayCanvas = document.getElementById("paint-overlay-canvas");
+const paintOverlayCtx = paintOverlayCanvas.getContext("2d");
+const canvasWrap = document.getElementById("canvas-wrap");
+const brushCursorEl = document.getElementById("brush-cursor");
+const dropOverlayEl = document.getElementById("drop-overlay");
+const plotLegend = document.getElementById("plot-legend");
+
+const btnOpenImage = document.getElementById("btn-open-image");
+const imageFileFallback = document.getElementById("image-file-fallback");
 const modeRadios = document.querySelectorAll('input[name="mode"]');
-const btnImport = document.getElementById("btn-import");
+const brushSizeControl = document.getElementById("brush-size-control");
+const inputBrushSize = document.getElementById("input-brush-size");
+const brushSizeVal = document.getElementById("brush-size-val");
 const btnUndo = document.getElementById("btn-undo");
 const btnRedo = document.getElementById("btn-redo");
 const btnResetView = document.getElementById("btn-reset-view");
 const btnClear = document.getElementById("btn-clear");
 
-const inputSigma = document.getElementById("input-sigma");
-const chkAutoSigma = document.getElementById("chk-auto-sigma");
-const inputK = document.getElementById("input-k");
-const chkAutoK = document.getElementById("chk-auto-k");
-const inputY0 = document.getElementById("input-y0");
-const btnY0ExtremeAvg = document.getElementById("btn-y0-extreme-avg");
-const chkWindow = document.getElementById("chk-window");
-const selectEndpointMode = document.getElementById("select-endpoint-mode");
-const inputCenterX = document.getElementById("input-center-x");
-const inputCenterY = document.getElementById("input-center-y");
+const sourceBadgeEl = document.getElementById("source-badge");
+const sourceNameEl = document.getElementById("source-name");
+const sourceMetaEl = document.getElementById("source-meta");
+const imageBinaryControls = document.getElementById("image-binary-controls");
+const imgThreshold = document.getElementById("img-threshold");
+const imgThresholdVal = document.getElementById("img-threshold-val");
+const imgInvert = document.getElementById("img-invert");
+const imgDetail = document.getElementById("img-detail");
+const imgCustomCellsWrap = document.getElementById("img-custom-cells-wrap");
+const imgCustomCells = document.getElementById("img-custom-cells");
+const inputPosX = document.getElementById("input-pos-x");
+const inputPosY = document.getElementById("input-pos-y");
+const chkLockAspect = document.getElementById("chk-lock-aspect");
 const inputSizeW = document.getElementById("input-size-w");
 const inputSizeH = document.getElementById("input-size-h");
-const chkLockAspect = document.getElementById("chk-lock-aspect");
+const inputCanvasW = document.getElementById("input-canvas-w");
+const inputCanvasH = document.getElementById("input-canvas-h");
+
+const inputK = document.getElementById("input-k");
+const chkAutoK = document.getElementById("chk-auto-k");
+const inputOmega = document.getElementById("input-omega");
+const chkAutoOmega = document.getElementById("chk-auto-omega");
+const inputBeta = document.getElementById("input-beta");
+const chkAutoBeta = document.getElementById("chk-auto-beta");
+const inputY0 = document.getElementById("input-y0");
 const selectFormat = document.getElementById("select-format");
 const btnGenerate = document.getElementById("btn-generate");
 const btnCopy = document.getElementById("btn-copy");
 
 const formulaOutput = document.getElementById("formula-output");
-const formulaTabs = document.querySelectorAll(".formula-tab");
 const statusBar = document.getElementById("status-bar");
 
-// Import modal elements
-const importModal = document.getElementById("import-modal");
-const btnModalClose = document.getElementById("btn-modal-close");
-const btnOpenFile = document.getElementById("btn-open-file");
-const fileInputFallback = document.getElementById("file-input-fallback");
-const importTextarea = document.getElementById("import-textarea");
-const importError = document.getElementById("import-error");
-const btnImportCancel = document.getElementById("btn-import-cancel");
-const btnImportSubmit = document.getElementById("btn-import-submit");
+// Offscreen canvases for 60 FPS brush drawing & binary image preview
+const paintCanvas = document.createElement("canvas");
+paintCanvas.width = PAINT_BASE_DIM;
+paintCanvas.height = PAINT_BASE_DIM;
+const paintCtx = paintCanvas.getContext("2d", { willReadFrequently: true });
+
+const imageMaskCanvas = document.createElement("canvas");
+imageMaskCanvas.width = PAINT_BASE_DIM;
+imageMaskCanvas.height = PAINT_BASE_DIM;
+const imageMaskCtx = imageMaskCanvas.getContext("2d");
+
+const defaultBounds = (w = DEFAULT_CANVAS_W, h = DEFAULT_CANVAS_H) => {
+  const sw = Math.max(Number(w) || DEFAULT_CANVAS_W, 1e-6);
+  const sh = Math.max(Number(h) || DEFAULT_CANVAS_H, 1e-6);
+  return {
+    xMin: -0.5 * sw,
+    xMax: 0.5 * sw,
+    yMin: -0.5 * sh,
+    yMax: 0.5 * sh,
+  };
+};
 
 const state = {
-  points: [],
-  splitResult: null,
+  mode: "view",
+  brushSize: Number(inputBrushSize.value) || 12,
+  sourceKind: "none",
+  sourceName: "",
+  sourceImage: null,
+  paintMask: new Uint8Array(PAINT_BASE_DIM * PAINT_BASE_DIM),
+  defaultCanvasWidth: DEFAULT_CANVAS_W,
+  defaultCanvasHeight: DEFAULT_CANVAS_H,
+  paintWidth: PAINT_BASE_DIM,
+  paintHeight: PAINT_BASE_DIM,
+  paintFrameBounds: defaultBounds(),
+  currentMaskBounds: defaultBounds(),
+  baseExtracted: null,
+  extracted: null,
+  placement: null,
+  isDirty: false,
   modelResult: null,
-  lastRawCurve: null,
-  formulaTarget: "f",
   formulaText: "",
-  mode: "add",
-  endpointMode: selectEndpointMode.value,
-  useWindow: chkWindow.checked,
-  y0Value: inputY0.value,
+  threshold: Number(imgThreshold.value) || 128,
+  invert: Boolean(imgInvert.checked),
+  detail: imgDetail.value || "unlimited",
+  customCells: Number(imgCustomCells.value) || 500,
+  y0Value: inputY0.value || "0",
+  autoK: chkAutoK.checked,
+  kValue: "",
+  autoOmega: chkAutoOmega.checked,
+  omegaValue: "",
+  autoBeta: chkAutoBeta.checked,
+  betaValue: "",
   centerX: 0,
   centerY: 0,
   pixelsPerUnit: 25,
   hasInitializedView: false,
   canvasWidth: 800,
   canvasHeight: 500,
-  isDraggingCurve: false,
-  dragPoints: [],
-  isMovingPoints: false,
-  moveStartData: { x: 0, y: 0 },
-  moveDelta: { dx: 0, dy: 0 },
+  isPainting: false,
+  lastPaintPt: null,
+  preStrokeSnapshot: null,
+  activePointerId: null,
   isPanning: false,
-  panMoved: false,
   panStartPx: { x: 0, y: 0 },
   panStartCenter: { x: 0, y: 0 },
-  panStartScreen: { x: 0, y: 0 },
+  pointerHover: null,
   visibility: {
     fill: true,
-    upperCurve: true,
-    lowerCurve: true,
-    separator: true,
-    upperPoints: true,
-    lowerPoints: true,
-    points: true,
-    extremes: true,
+    cells: false,
+    underlay: true,
   },
   lastLegendSignature: "",
+  renderToken: 0,
+  renderRafId: null,
 };
 
-const PLOT_PAD = { left: 52, right: 18, top: 18, bottom: 34 };
+const history = createHistory(40);
 
 function setStatus(message) {
   statusBar.textContent = message;
@@ -135,6 +195,31 @@ function screenToData(sx, sy) {
   return { x: dx, y: dy };
 }
 
+function currentDefaultBounds() {
+  return defaultBounds(state.defaultCanvasWidth, state.defaultCanvasHeight);
+}
+
+function resizePaintBufferEmpty(pw, ph) {
+  state.paintWidth = pw;
+  state.paintHeight = ph;
+  if (paintCanvas.width !== pw || paintCanvas.height !== ph) {
+    paintCanvas.width = pw;
+    paintCanvas.height = ph;
+  }
+  paintCtx.clearRect(0, 0, pw, ph);
+  state.paintMask = new Uint8Array(pw * ph);
+}
+
+function dataToPaintPx(dx, dy) {
+  const b = state.paintFrameBounds || currentDefaultBounds();
+  const w = Math.max(b.xMax - b.xMin, 1e-9);
+  const h = Math.max(b.yMax - b.yMin, 1e-9);
+  return {
+    px: ((dx - b.xMin) / w) * Math.max(state.paintWidth - 1, 1),
+    py: ((b.yMax - dy) / h) * Math.max(state.paintHeight - 1, 1),
+  };
+}
+
 function niceStep(span, targetTicks = 8) {
   if (!Number.isFinite(span) || span <= 0) {
     return 1;
@@ -156,22 +241,247 @@ function formatTick(val, step) {
   return Number(val.toFixed(decimals)).toString();
 }
 
-function drawStar(cx, cy, outerR, innerR, fillColor, strokeColor) {
-  ctx.beginPath();
-  for (let i = 0; i < 10; i++) {
-    const r = i % 2 === 0 ? outerR : innerR;
-    const angle = -Math.PI / 2 + (i * Math.PI) / 5;
-    const x = cx + Math.cos(angle) * r;
-    const y = cy + Math.sin(angle) * r;
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
+function getMaxCellsForDetail(detail, customVal = state.customCells) {
+  if (detail === "light") return 35;
+  if (detail === "high") return 120;
+  if (detail === "ultra") return 200;
+  if (detail === "extreme") return 600;
+  if (detail === "max") return 1200;
+  if (detail === "unlimited") return Infinity;
+  if (detail === "custom") {
+    return Math.max(1, Math.min(5000, Math.floor(Number(customVal) || 500)));
   }
-  ctx.closePath();
-  ctx.fillStyle = fillColor;
-  ctx.fill();
-  ctx.lineWidth = 1.4;
-  ctx.strokeStyle = strokeColor;
-  ctx.stroke();
+  return 75;
+}
+
+function buildMaskFromLuminance(lum, threshold, invert) {
+  const mask = new Uint8Array(lum.length);
+  for (let i = 0; i < lum.length; i++) {
+    mask[i] = invert ? (lum[i] >= threshold ? 1 : 0) : (lum[i] < threshold ? 1 : 0);
+  }
+  return mask;
+}
+
+function maskHasInk(mask) {
+  for (let i = 0; i < mask.length; i++) {
+    if (mask[i]) return true;
+  }
+  return false;
+}
+
+function syncMaskToCanvas(mask, w, h, targetCanvas, targetCtx) {
+  if (targetCanvas.width !== w || targetCanvas.height !== h) {
+    targetCanvas.width = w;
+    targetCanvas.height = h;
+  }
+  const imgData = targetCtx.createImageData(w, h);
+  const data = imgData.data;
+  for (let i = 0; i < mask.length; i++) {
+    const p = i * 4;
+    if (mask[i]) {
+      data[p] = 24;
+      data[p + 1] = 28;
+      data[p + 2] = 36;
+      data[p + 3] = 255;
+    } else {
+      data[p + 3] = 0;
+    }
+  }
+  targetCtx.putImageData(imgData, 0, 0);
+}
+
+function syncPaintCanvasFromMask(mask, pw = state.paintWidth, ph = state.paintHeight) {
+  state.paintWidth = pw;
+  state.paintHeight = ph;
+  syncMaskToCanvas(mask, pw, ph, paintCanvas, paintCtx);
+}
+
+function readMaskFromPaintCanvas() {
+  const pw = state.paintWidth;
+  const ph = state.paintHeight;
+  const rgba = paintCtx.getImageData(0, 0, pw, ph).data;
+  const mask = new Uint8Array(pw * ph);
+  for (let i = 0; i < mask.length; i++) {
+    mask[i] = rgba[i * 4 + 3] >= 128 ? 1 : 0;
+  }
+  return mask;
+}
+
+function syncImageMaskCanvas() {
+  if (!state.sourceImage) {
+    imageMaskCtx.clearRect(0, 0, imageMaskCanvas.width, imageMaskCanvas.height);
+    return;
+  }
+  const { width, height, luminance } = state.sourceImage;
+  const mask = buildMaskFromLuminance(luminance, state.threshold, state.invert);
+  syncMaskToCanvas(mask, width, height, imageMaskCanvas, imageMaskCtx);
+}
+
+function computeImageMaskBounds(width, height, luminance) {
+  const mask = buildMaskFromLuminance(luminance, state.threshold, state.invert);
+  let x0 = width;
+  let x1 = -1;
+  let y0Px = height;
+  let y1Px = -1;
+  for (let py = 0; py < height; py++) {
+    const off = py * width;
+    for (let px = 0; px < width; px++) {
+      if (mask[off + px]) {
+        if (px < x0) x0 = px;
+        if (px > x1) x1 = px;
+        if (py < y0Px) y0Px = py;
+        if (py > y1Px) y1Px = py;
+      }
+    }
+  }
+  if (x1 < x0 || y1Px < y0Px) {
+    return currentDefaultBounds();
+  }
+  const bboxW = x1 - x0 + 1;
+  const bboxH = y1Px - y0Px + 1;
+  const spanPx = Math.max(bboxW, bboxH, 1);
+  const cxPx = 0.5 * (x0 + x1);
+  const cyPx = 0.5 * (y0Px + y1Px);
+  const scale = 10.0 / spanPx;
+  return {
+    xMin: (0 - cxPx) * scale,
+    xMax: (width - 1 - cxPx) * scale,
+    yMin: (cyPx - (height - 1)) * scale,
+    yMax: (cyPx - 0) * scale,
+  };
+}
+
+function bakeCurrentImageToBrush() {
+  if (state.sourceKind !== "image" || !state.sourceImage) {
+    return;
+  }
+  syncImageMaskCanvas();
+  const b = state.currentMaskBounds || currentDefaultBounds();
+  const fb = state.paintFrameBounds || { ...b };
+  const frameW = Math.max(fb.xMax - fb.xMin, 1e-6);
+  const frameH = Math.max(fb.yMax - fb.yMin, 1e-6);
+  const { width: pw, height: ph } = computePaintPixelSize(frameW, frameH);
+  state.paintFrameBounds = { ...fb };
+  resizePaintBufferEmpty(pw, ph);
+  const pTL = dataToPaintPx(b.xMin, b.yMax);
+  const pBR = dataToPaintPx(b.xMax, b.yMin);
+  paintCtx.drawImage(
+    imageMaskCanvas,
+    pTL.px,
+    pTL.py,
+    Math.max(1, pBR.px - pTL.px),
+    Math.max(1, pBR.py - pTL.py),
+  );
+  state.paintMask = readMaskFromPaintCanvas();
+  state.sourceKind = "brush";
+  state.sourceName = `${state.sourceImage.fileName} (編集)`;
+  state.sourceImage = null;
+  state.currentMaskBounds = { ...state.paintFrameBounds };
+  state.placement = null;
+}
+
+function formatCompactNumber(val) {
+  if (Math.abs(val) < 1e-12) {
+    return "0";
+  }
+  if (Math.abs(val) >= 0.01) {
+    return String(Number(val.toFixed(3)));
+  }
+  return String(Number(val.toPrecision(4)));
+}
+
+function syncPlacementInputs() {
+  const st = state.extracted?.stats;
+  if (!st || state.sourceKind === "none") {
+    inputPosX.value = "";
+    inputPosY.value = "";
+    inputSizeW.value = "";
+    inputSizeH.value = "";
+    inputPosX.disabled = true;
+    inputPosY.disabled = true;
+    inputSizeW.disabled = true;
+    inputSizeH.disabled = true;
+    return;
+  }
+  const cx = 0.5 * (st.xMin + st.xMax);
+  const cy = 0.5 * (st.yMin + st.yMax);
+  const w = Math.max(st.xMax - st.xMin, 0);
+  const h = Math.max(st.yMax - st.yMin, 0);
+  inputPosX.disabled = false;
+  inputPosY.disabled = false;
+  inputSizeW.disabled = w <= 1e-12;
+  inputSizeH.disabled = h <= 1e-12;
+  inputPosX.value = formatCompactNumber(cx);
+  inputPosY.value = formatCompactNumber(cy);
+  inputSizeW.value = formatCompactNumber(w);
+  inputSizeH.value = formatCompactNumber(h);
+}
+
+function syncCanvasSizeInputs(force = false) {
+  const fb = state.paintFrameBounds || currentDefaultBounds();
+  const w = Math.max(fb.xMax - fb.xMin, 0.01);
+  const h = Math.max(fb.yMax - fb.yMin, 0.01);
+  if (force || document.activeElement !== inputCanvasW) {
+    inputCanvasW.value = formatCompactNumber(w);
+  }
+  if (force || document.activeElement !== inputCanvasH) {
+    inputCanvasH.value = formatCompactNumber(h);
+  }
+}
+
+function updateSourceCard() {
+  if (state.sourceKind === "image") {
+    sourceBadgeEl.textContent = "画像";
+    sourceBadgeEl.className = "source-badge is-image";
+    sourceNameEl.textContent = state.sourceName || "読み込み画像";
+  } else if (state.sourceKind === "brush") {
+    sourceBadgeEl.textContent = "手描き";
+    sourceBadgeEl.className = "source-badge is-brush";
+    sourceNameEl.textContent = state.sourceName || "手描きキャンバス";
+  } else {
+    sourceBadgeEl.textContent = "未選択";
+    sourceBadgeEl.className = "source-badge is-empty";
+    sourceNameEl.textContent = "画像または手描き";
+    sourceMetaEl.textContent = "画像を開くか、黒ブラシで描いて変換します";
+    sourceMetaEl.classList.remove("is-dirty");
+    return;
+  }
+
+  if (state.isDirty) {
+    sourceMetaEl.textContent = "未変換の変更あり（「関数を生成」または Enter で変換）";
+    sourceMetaEl.classList.add("is-dirty");
+  } else if (state.extracted && state.extracted.stats) {
+    const st = state.extracted.stats;
+    const drop = st.droppedCells > 0 ? `（微小 ${st.droppedCells} 除外）` : "";
+    sourceMetaEl.textContent = `${st.cellCount} セル / ${st.gaussianCount} ガウス項${drop}`;
+    sourceMetaEl.classList.remove("is-dirty");
+  } else {
+    sourceMetaEl.textContent = "変換待機中";
+    sourceMetaEl.classList.remove("is-dirty");
+  }
+}
+
+function syncUIControls() {
+  imageBinaryControls.classList.toggle("is-disabled", state.sourceKind !== "image");
+  imgCustomCellsWrap.classList.toggle("hidden", state.detail !== "custom");
+  imgThresholdVal.textContent = String(state.threshold);
+  brushSizeVal.textContent = String(state.brushSize);
+
+  inputK.readOnly = state.autoK;
+  inputOmega.readOnly = state.autoOmega;
+  inputBeta.readOnly = state.autoBeta;
+
+  plotCanvas.classList.toggle("is-view", state.mode === "view" && !state.isPanning);
+  plotCanvas.classList.toggle("is-panning", state.isPanning);
+  plotCanvas.classList.toggle("is-brush", state.mode === "draw" || state.mode === "erase");
+  brushSizeControl.classList.toggle("is-inactive", state.mode === "view");
+
+  btnUndo.disabled = !history.canUndo();
+  btnRedo.disabled = !history.canRedo();
+  syncPlacementInputs();
+  syncCanvasSizeInputs();
+  updateSourceCard();
+  updateBrushCursor();
 }
 
 function updateLegendOverlay(items) {
@@ -202,23 +512,33 @@ function updateLegendOverlay(items) {
     checkbox.checked = visible;
     checkbox.addEventListener("change", () => {
       state.visibility[item.key] = checkbox.checked;
-      drawCanvas();
+      row.classList.toggle("is-hidden", !checkbox.checked);
+      state.lastLegendSignature = items
+        .map((it) => `${it.key}:${state.visibility[it.key] ? 1 : 0}`)
+        .join("|");
+      if (item.key === "fill") {
+        drawCanvas();
+      } else {
+        drawOverlayCanvas();
+      }
     });
 
     const symbol = document.createElement("span");
     symbol.className = "legend-symbol";
-    if (item.type === "line") {
+    if (item.type === "swatch") {
+      const sw = document.createElement("span");
+      sw.className = "legend-swatch";
+      sw.style.color = item.color;
+      symbol.appendChild(sw);
+    } else if (item.type === "cell-box") {
+      const box = document.createElement("span");
+      box.className = "legend-cell-box";
+      symbol.appendChild(box);
+    } else {
       const line = document.createElement("span");
-      line.className = item.dashed ? "legend-line dashed" : "legend-line";
+      line.className = "legend-line";
       line.style.color = item.color;
       symbol.appendChild(line);
-    } else if (item.type === "star") {
-      symbol.innerHTML = `<svg class="legend-star" viewBox="0 0 24 24" aria-hidden="true"><polygon points="12,2 14.9,8.6 22,9.3 16.6,14 18.2,21 12,17.3 5.8,21 7.4,14 2,9.3 9.1,8.6" fill="${item.color}"/></svg>`;
-    } else {
-      const dot = document.createElement("span");
-      dot.className = "legend-dot";
-      dot.style.color = item.color;
-      symbol.appendChild(dot);
     }
 
     const label = document.createElement("span");
@@ -233,294 +553,1117 @@ function updateLegendOverlay(items) {
   plotLegend.replaceChildren(frag);
 }
 
-function drawCanvas() {
-  const dpr = window.devicePixelRatio || 1;
-  const width = state.canvasWidth;
-  const height = state.canvasHeight;
-  if (canvas.width !== Math.round(width * dpr) || canvas.height !== Math.round(height * dpr)) {
-    canvas.width = Math.round(width * dpr);
-    canvas.height = Math.round(height * dpr);
-  }
-
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, width, height);
-  ctx.fillStyle = "#ffffff";
-  ctx.fillRect(0, 0, width, height);
-
-  const rect = getPlotRect();
-  const { xMin, xMax, yMin, yMax } = getViewBounds();
-  const xSpan = xMax - xMin;
-  const gridStep = niceStep(75 / state.pixelsPerUnit, 1);
-
-  // Grid lines
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(rect.x, rect.y, rect.w, rect.h);
-  ctx.clip();
-
-  ctx.strokeStyle = "#eceff4";
-  ctx.lineWidth = 1;
-  const xStart = Math.ceil(xMin / gridStep) * gridStep;
-  for (let gx = xStart; gx <= xMax + gridStep * 0.5; gx += gridStep) {
-    const { x } = dataToScreen(gx, 0);
-    ctx.beginPath();
-    ctx.moveTo(x, rect.y);
-    ctx.lineTo(x, rect.y + rect.h);
-    ctx.stroke();
-  }
-  const yStart = Math.ceil(yMin / gridStep) * gridStep;
-  for (let gy = yStart; gy <= yMax + gridStep * 0.5; gy += gridStep) {
-    const { y } = dataToScreen(0, gy);
-    ctx.beginPath();
-    ctx.moveTo(rect.x, y);
-    ctx.lineTo(rect.x + rect.w, y);
-    ctx.stroke();
-  }
-
-  // Origin axes
-  ctx.strokeStyle = "#9aa3b2";
-  ctx.lineWidth = 1.2;
-  if (xMin <= 0 && xMax >= 0) {
-    const { x } = dataToScreen(0, 0);
-    ctx.beginPath();
-    ctx.moveTo(x, rect.y);
-    ctx.lineTo(x, rect.y + rect.h);
-    ctx.stroke();
-  }
-  if (yMin <= 0 && yMax >= 0) {
-    const { y } = dataToScreen(0, 0);
-    ctx.beginPath();
-    ctx.moveTo(rect.x, y);
-    ctx.lineTo(rect.x + rect.w, y);
-    ctx.stroke();
-  }
-
+function syncLegendFromState() {
+  const m = state.modelResult;
   const legendItems = [];
-  const mdx = state.isMovingPoints ? state.moveDelta.dx : 0;
-  const mdy = state.isMovingPoints ? state.moveDelta.dy : 0;
-
-  // Fitted model curves across the entire visible x range
-  if (state.modelResult) {
-    const m = state.modelResult;
-    const cyclesInView = (m.k * Math.max(xSpan, 1e-9)) / (2 * Math.PI);
-    const nSamples = Math.min(8000, Math.max(2500, Math.round(cyclesInView * 16)));
-    const dx = xSpan / (nSamples - 1);
-
-    const drawCurve = (evalFn, color, lineWidth, alpha) => {
-      ctx.save();
-      ctx.globalAlpha = alpha;
-      ctx.strokeStyle = color;
-      ctx.lineWidth = lineWidth;
-      ctx.beginPath();
-      for (let i = 0; i < nSamples; i++) {
-        const xv = xMin + i * dx;
-        const yv = evalFn(xv - mdx) + mdy;
-        const pt = dataToScreen(xv, yv);
-        if (i === 0) ctx.moveTo(pt.x, pt.y);
-        else ctx.lineTo(pt.x, pt.y);
-      }
-      ctx.stroke();
-      ctx.restore();
-    };
-
-    if (state.visibility.fill) {
-      drawCurve((x) => m.evalColoring(x), "#5b4bdb", 1.2, 0.88);
-    }
-    if (state.visibility.upperCurve) {
-      drawCurve((x) => m.evalUpper(x), "#d62728", 1.3, 0.7);
-    }
-    if (state.visibility.lowerCurve) {
-      drawCurve((x) => m.evalLower(x), "#1f77b4", 1.3, 0.7);
-    }
-
+  if (m) {
     legendItems.push({ key: "fill", type: "line", color: "#5b4bdb", label: "f(x)" });
-    legendItems.push({ key: "upperCurve", type: "line", color: "#d62728", label: "U(x)" });
-    legendItems.push({ key: "lowerCurve", type: "line", color: "#1f77b4", label: "L(x)" });
+    legendItems.push({ key: "cells", type: "cell-box", color: "#2b8a3e", label: "セル（上:赤 / 下:青）" });
   }
-
-  // Separator curve
-  if (state.splitResult) {
-    if (state.visibility.separator) {
-      const { curveX, curveY } = state.splitResult;
-      ctx.save();
-      ctx.strokeStyle = "#2e8b57";
-      ctx.lineWidth = 1.9;
-      ctx.setLineDash([6, 4]);
-      ctx.beginPath();
-      for (let i = 0; i < curveX.length; i++) {
-        const pt = dataToScreen(curveX[i] + mdx, curveY[i] + mdy);
-        if (i === 0) ctx.moveTo(pt.x, pt.y);
-        else ctx.lineTo(pt.x, pt.y);
-      }
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.restore();
-    }
-    legendItems.push({ key: "separator", type: "line", color: "#2e8b57", dashed: true, label: "仕切り曲線" });
+  if (state.sourceKind !== "none") {
+    legendItems.push({ key: "underlay", type: "swatch", color: "#181c24", label: "下絵" });
   }
-
-  // Active drag preview line
-  if (state.isDraggingCurve && state.dragPoints.length > 0) {
-    ctx.save();
-    ctx.strokeStyle = "#2e8b57";
-    ctx.lineWidth = 2;
-    ctx.setLineDash([6, 4]);
-    ctx.beginPath();
-    state.dragPoints.forEach(([px, py], idx) => {
-      const pt = dataToScreen(px, py);
-      if (idx === 0) ctx.moveTo(pt.x, pt.y);
-      else ctx.lineTo(pt.x, pt.y);
-    });
-    ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.restore();
-  }
-
-  // Points
-  if (state.points.length > 0) {
-    const drawDots = (indices, color) => {
-      ctx.fillStyle = color;
-      for (const idx of indices) {
-        const [px, py] = state.points[idx];
-        const pt = dataToScreen(px + mdx, py + mdy);
-        ctx.beginPath();
-        ctx.arc(pt.x, pt.y, 4.2, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    };
-
-    if (state.splitResult) {
-      if (state.visibility.upperPoints) {
-        drawDots(state.splitResult.upperIndices, "#d62728");
-      }
-      if (state.visibility.lowerPoints) {
-        drawDots(state.splitResult.lowerIndices, "#1f77b4");
-      }
-      legendItems.push({ key: "upperPoints", type: "dot", color: "#d62728", label: "上側 (U)" });
-      legendItems.push({ key: "lowerPoints", type: "dot", color: "#1f77b4", label: "下側 (L)" });
-    } else {
-      if (state.visibility.points) {
-        drawDots(state.points.map((_, idx) => idx), "#2d333f");
-      }
-      legendItems.push({ key: "points", type: "dot", color: "#2d333f", label: "点群" });
-    }
-
-    if ((state.mode === "split" || state.mode === "move" || state.splitResult) && state.points.length >= 2) {
-      try {
-        const { leftIdx, rightIdx } = findExtremeIndices(state.points);
-        if (state.visibility.extremes) {
-          const isSplitMode = state.splitResult && state.splitResult.endpointMode === "split";
-          const upperSet = isSplitMode ? new Set(state.splitResult.upperIndices) : null;
-          for (const idx of [leftIdx, rightIdx]) {
-            const [px, py] = state.points[idx];
-            const pt = dataToScreen(px + mdx, py + mdy);
-            const starColor = isSplitMode ? (upperSet.has(idx) ? "#d62728" : "#1f77b4") : "#2e8b57";
-            drawStar(pt.x, pt.y, 9, 4.2, starColor, "#ffffff");
-          }
-        }
-        legendItems.push({ key: "extremes", type: "star", color: "#2e8b57", label: "左端・右端" });
-      } catch {
-        // Ignore if x values collapse
-      }
-    }
-  }
-
-  ctx.restore();
-
-  // Plot border
-  ctx.strokeStyle = "#bcc4d0";
-  ctx.lineWidth = 1;
-  ctx.strokeRect(rect.x, rect.y, rect.w, rect.h);
-
-  // Axis tick labels
-  ctx.fillStyle = "#5a6375";
-  ctx.font = "11px Consolas, monospace";
-  ctx.textAlign = "center";
-  ctx.textBaseline = "top";
-  for (let gx = xStart; gx <= xMax + gridStep * 0.5; gx += gridStep) {
-    const { x } = dataToScreen(gx, 0);
-    if (x >= rect.x - 2 && x <= rect.x + rect.w + 2) {
-      ctx.fillText(formatTick(gx, gridStep), x, rect.y + rect.h + 6);
-    }
-  }
-
-  ctx.textAlign = "right";
-  ctx.textBaseline = "middle";
-  for (let gy = yStart; gy <= yMax + gridStep * 0.5; gy += gridStep) {
-    const { y } = dataToScreen(0, gy);
-    if (y >= rect.y - 2 && y <= rect.y + rect.h + 2) {
-      ctx.fillText(formatTick(gy, gridStep), rect.x - 6, y);
-    }
-  }
-
   updateLegendOverlay(legendItems);
 }
 
-function syncParamEntryStates() {
-  inputSigma.readOnly = chkAutoSigma.checked;
-  inputK.readOnly = chkAutoK.checked;
+function updateBrushCursor() {
+  const show =
+    (state.mode === "draw" || state.mode === "erase") &&
+    state.pointerHover !== null &&
+    !state.isPanning;
+  if (!show) {
+    brushCursorEl.classList.add("hidden");
+    return;
+  }
+  const fb = state.paintFrameBounds || currentDefaultBounds();
+  const frameW = Math.max(fb.xMax - fb.xMin, 1e-6);
+  const frameH = Math.max(fb.yMax - fb.yMin, 1e-6);
+  const diamX = Math.max(
+    4,
+    state.brushSize * (frameW / Math.max(state.paintWidth - 1, 1)) * state.pixelsPerUnit,
+  );
+  const diamY = Math.max(
+    4,
+    state.brushSize * (frameH / Math.max(state.paintHeight - 1, 1)) * state.pixelsPerUnit,
+  );
+  brushCursorEl.classList.remove("hidden");
+  brushCursorEl.classList.toggle("is-eraser", state.mode === "erase");
+  brushCursorEl.style.left = `${state.pointerHover.x}px`;
+  brushCursorEl.style.top = `${state.pointerHover.y}px`;
+  brushCursorEl.style.width = `${diamX}px`;
+  brushCursorEl.style.height = `${diamY}px`;
 }
 
-function invalidateFit() {
-  state.splitResult = null;
-  state.modelResult = null;
-  state.lastRawCurve = null;
-  state.formulaText = "";
-  formulaOutput.value = "";
+function drawOverlayCanvas() {
+  const dpr = window.devicePixelRatio || 1;
+  const width = state.canvasWidth;
+  const height = state.canvasHeight;
+  if (
+    paintOverlayCanvas.width !== Math.round(width * dpr) ||
+    paintOverlayCanvas.height !== Math.round(height * dpr)
+  ) {
+    paintOverlayCanvas.width = Math.round(width * dpr);
+    paintOverlayCanvas.height = Math.round(height * dpr);
+  }
+
+  paintOverlayCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  paintOverlayCtx.clearRect(0, 0, width, height);
+
+  const rect = getPlotRect();
+  paintOverlayCtx.save();
+  paintOverlayCtx.beginPath();
+  paintOverlayCtx.rect(rect.x, rect.y, rect.w, rect.h);
+  paintOverlayCtx.clip();
+
+  // Always draw the active canvas frame
+  {
+    const fb = state.paintFrameBounds || currentDefaultBounds();
+    const tl = dataToScreen(fb.xMin, fb.yMax);
+    const br = dataToScreen(fb.xMax, fb.yMin);
+    paintOverlayCtx.save();
+    if (state.mode !== "view") {
+      paintOverlayCtx.strokeStyle = "rgba(76, 70, 216, 0.55)";
+    } else if (state.sourceKind === "none") {
+      paintOverlayCtx.strokeStyle = "rgba(120, 130, 150, 0.35)";
+    } else {
+      paintOverlayCtx.strokeStyle = "rgba(120, 130, 150, 0.4)";
+    }
+    paintOverlayCtx.lineWidth = 1.25;
+    paintOverlayCtx.setLineDash([6, 4]);
+    paintOverlayCtx.strokeRect(tl.x, tl.y, br.x - tl.x, br.y - tl.y);
+    paintOverlayCtx.restore();
+  }
+
+  // Draw crisp raster underlay (image mask or hand-drawn strokes)
+  if (state.visibility.underlay && state.sourceKind !== "none") {
+    const srcCanvas = state.sourceKind === "brush" ? paintCanvas : imageMaskCanvas;
+    const b = state.currentMaskBounds || currentDefaultBounds();
+    const tl = dataToScreen(b.xMin, b.yMax);
+    const br = dataToScreen(b.xMax, b.yMin);
+    const isDrawingNow = state.mode === "draw" || state.mode === "erase";
+    const hasGraph = Boolean(state.modelResult && state.visibility.fill);
+    const alpha = isDrawingNow || !hasGraph || state.isDirty ? 0.85 : 0.16;
+
+    paintOverlayCtx.save();
+    paintOverlayCtx.globalAlpha = alpha;
+    paintOverlayCtx.imageSmoothingEnabled = true;
+    paintOverlayCtx.drawImage(srcCanvas, tl.x, tl.y, br.x - tl.x, br.y - tl.y);
+    paintOverlayCtx.restore();
+  }
+
+  // Draw extracted cells with color-coded upper (red) and lower (blue) contours
+  const m = state.modelResult;
+  if (m && Array.isArray(m.strips) && state.visibility.cells) {
+    const { xMin, xMax } = getViewBounds();
+    const y0 = m.y0;
+    const marginX = 2 / Math.max(state.pixelsPerUnit, 1e-4);
+
+    for (let idx = 0; idx < m.strips.length; idx++) {
+      const s = m.strips[idx];
+      if (s.b < xMin || s.a > xMax) continue;
+      const xStart = Math.max(s.a, xMin - marginX);
+      const xEnd = Math.min(s.b, xMax + marginX);
+      if (xEnd <= xStart) continue;
+
+      const nPts = Math.max(8, Math.min(240, Math.ceil((xEnd - xStart) * state.pixelsPerUnit * 0.8) + 4));
+      const dx = (xEnd - xStart) / (nPts - 1);
+      const hue = (idx * 137.508) % 360;
+
+      const upperPts = new Array(nPts);
+      const lowerPts = new Array(nPts);
+      for (let i = 0; i < nPts; i++) {
+        const xv = xStart + i * dx;
+        upperPts[i] = dataToScreen(xv, y0 + s.evalUpperRel(xv));
+        lowerPts[i] = dataToScreen(xv, y0 + s.evalLowerRel(xv));
+      }
+
+      // 1) Translucent cell interior fill
+      paintOverlayCtx.beginPath();
+      for (let i = 0; i < nPts; i++) {
+        if (i === 0) paintOverlayCtx.moveTo(upperPts[i].x, upperPts[i].y);
+        else paintOverlayCtx.lineTo(upperPts[i].x, upperPts[i].y);
+      }
+      for (let i = nPts - 1; i >= 0; i--) {
+        paintOverlayCtx.lineTo(lowerPts[i].x, lowerPts[i].y);
+      }
+      paintOverlayCtx.closePath();
+      paintOverlayCtx.fillStyle = `hsla(${hue.toFixed(1)}, 70%, 52%, 0.20)`;
+      paintOverlayCtx.fill();
+
+      // 2) Subtle vertical cut walls at [a, b]
+      paintOverlayCtx.save();
+      paintOverlayCtx.strokeStyle = `hsla(${hue.toFixed(1)}, 45%, 38%, 0.55)`;
+      paintOverlayCtx.lineWidth = 1.0;
+      paintOverlayCtx.beginPath();
+      if (s.a >= xMin - marginX) {
+        paintOverlayCtx.moveTo(upperPts[0].x, upperPts[0].y);
+        paintOverlayCtx.lineTo(lowerPts[0].x, lowerPts[0].y);
+      }
+      if (s.b <= xMax + marginX) {
+        paintOverlayCtx.moveTo(upperPts[nPts - 1].x, upperPts[nPts - 1].y);
+        paintOverlayCtx.lineTo(lowerPts[nPts - 1].x, lowerPts[nPts - 1].y);
+      }
+      paintOverlayCtx.stroke();
+      paintOverlayCtx.restore();
+
+      // 3) Upper contour U_c(x) in red
+      paintOverlayCtx.save();
+      paintOverlayCtx.strokeStyle = "#d62728";
+      paintOverlayCtx.lineWidth = 1.65;
+      paintOverlayCtx.globalAlpha = 0.92;
+      paintOverlayCtx.lineCap = "round";
+      paintOverlayCtx.lineJoin = "round";
+      paintOverlayCtx.beginPath();
+      for (let i = 0; i < nPts; i++) {
+        if (i === 0) paintOverlayCtx.moveTo(upperPts[i].x, upperPts[i].y);
+        else paintOverlayCtx.lineTo(upperPts[i].x, upperPts[i].y);
+      }
+      paintOverlayCtx.stroke();
+
+      // 4) Lower contour L_c(x) in blue
+      paintOverlayCtx.strokeStyle = "#1f77b4";
+      paintOverlayCtx.beginPath();
+      for (let i = 0; i < nPts; i++) {
+        if (i === 0) paintOverlayCtx.moveTo(lowerPts[i].x, lowerPts[i].y);
+        else paintOverlayCtx.lineTo(lowerPts[i].x, lowerPts[i].y);
+      }
+      paintOverlayCtx.stroke();
+      paintOverlayCtx.restore();
+    }
+  }
+
+  paintOverlayCtx.restore();
+}
+
+function drawCanvas() {
+  state.renderToken += 1;
+  if (state.renderRafId !== null) {
+    cancelAnimationFrame(state.renderRafId);
+    state.renderRafId = null;
+  }
+  const token = state.renderToken;
+
+  const dpr = window.devicePixelRatio || 1;
+  const width = state.canvasWidth;
+  const height = state.canvasHeight;
+  if (plotCanvas.width !== Math.round(width * dpr) || plotCanvas.height !== Math.round(height * dpr)) {
+    plotCanvas.width = Math.round(width * dpr);
+    plotCanvas.height = Math.round(height * dpr);
+  }
+
+  plotCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  plotCtx.clearRect(0, 0, width, height);
+  plotCtx.fillStyle = "#ffffff";
+  plotCtx.fillRect(0, 0, width, height);
+
+  const rect = getPlotRect();
+  const { xMin, xMax, yMin, yMax } = getViewBounds();
+  const gridStep = niceStep(75 / state.pixelsPerUnit, 1);
+  const xStart = Math.ceil(xMin / gridStep) * gridStep;
+  const yStart = Math.ceil(yMin / gridStep) * gridStep;
+
+  // Grid & origin axes inside clip rect
+  plotCtx.save();
+  plotCtx.beginPath();
+  plotCtx.rect(rect.x, rect.y, rect.w, rect.h);
+  plotCtx.clip();
+
+  plotCtx.strokeStyle = "#eceff4";
+  plotCtx.lineWidth = 1;
+  for (let gx = xStart; gx <= xMax + gridStep * 0.5; gx += gridStep) {
+    const { x } = dataToScreen(gx, 0);
+    plotCtx.beginPath();
+    plotCtx.moveTo(x, rect.y);
+    plotCtx.lineTo(x, rect.y + rect.h);
+    plotCtx.stroke();
+  }
+  for (let gy = yStart; gy <= yMax + gridStep * 0.5; gy += gridStep) {
+    const { y } = dataToScreen(0, gy);
+    plotCtx.beginPath();
+    plotCtx.moveTo(rect.x, y);
+    plotCtx.lineTo(rect.x + rect.w, y);
+    plotCtx.stroke();
+  }
+
+  plotCtx.strokeStyle = "#9aa3b2";
+  plotCtx.lineWidth = 1.2;
+  if (xMin <= 0 && xMax >= 0) {
+    const { x } = dataToScreen(0, 0);
+    plotCtx.beginPath();
+    plotCtx.moveTo(x, rect.y);
+    plotCtx.lineTo(x, rect.y + rect.h);
+    plotCtx.stroke();
+  }
+  if (yMin <= 0 && yMax >= 0) {
+    const { y } = dataToScreen(0, 0);
+    plotCtx.beginPath();
+    plotCtx.moveTo(rect.x, y);
+    plotCtx.lineTo(rect.x + rect.w, y);
+    plotCtx.stroke();
+  }
+  plotCtx.restore();
+
+  // Plot border & axis ticks outside clip rect
+  plotCtx.strokeStyle = "#bcc4d0";
+  plotCtx.lineWidth = 1;
+  plotCtx.strokeRect(rect.x, rect.y, rect.w, rect.h);
+
+  plotCtx.fillStyle = "#5a6375";
+  plotCtx.font = "11px Consolas, monospace";
+  plotCtx.textAlign = "center";
+  plotCtx.textBaseline = "top";
+  for (let gx = xStart; gx <= xMax + gridStep * 0.5; gx += gridStep) {
+    const { x } = dataToScreen(gx, 0);
+    if (x >= rect.x - 2 && x <= rect.x + rect.w + 2) {
+      plotCtx.fillText(formatTick(gx, gridStep), x, rect.y + rect.h + 6);
+    }
+  }
+
+  plotCtx.textAlign = "right";
+  plotCtx.textBaseline = "middle";
+  for (let gy = yStart; gy <= yMax + gridStep * 0.5; gy += gridStep) {
+    const { y } = dataToScreen(0, gy);
+    if (y >= rect.y - 2 && y <= rect.y + rect.h + 2) {
+      plotCtx.fillText(formatTick(gy, gridStep), rect.x - 6, y);
+    }
+  }
+
+  const m = state.modelResult;
+  syncLegendFromState();
+  drawOverlayCanvas();
+
+  if (!m || !state.visibility.fill) {
+    return;
+  }
+
+  // Full-resolution graph stroke (no sample caps or cycle drops)
+  const lineWidth = Math.max(0.45, Math.min(1.4, (state.pixelsPerUnit / 60) * 0.75));
+  const strokeAlpha = Math.max(0.65, Math.min(0.92, 0.65 + (state.pixelsPerUnit - 45) / 400));
+
+  let activeLeft = xMin;
+  let activeRight = xMax;
+  if (m.useWindow && Array.isArray(m.strips) && m.strips.length > 0) {
+    let sMin = Infinity;
+    let sMax = -Infinity;
+    for (const s of m.strips) {
+      if (s.a - s.pad < sMin) sMin = s.a - s.pad;
+      if (s.b + s.pad > sMax) sMax = s.b + s.pad;
+    }
+    activeLeft = sMin;
+    activeRight = sMax;
+  }
+
+  const drawMinX = Math.max(xMin, activeLeft);
+  const drawMaxX = Math.min(xMax, activeRight);
+  const activeSpan = Math.max(drawMaxX - drawMinX, 0);
+
+  const cyclesK = (m.k * activeSpan) / (2 * Math.PI);
+  const samplesFromK = Math.ceil(cyclesK * 24);
+  const sweepsOmega = m.omega ? (m.omega * activeSpan) / Math.PI : 0;
+  const samplesPerSweep = Math.max(48, Math.min(256, Math.round((m.beta || 20) * 1.5)));
+  const samplesFromOmega = Math.ceil(sweepsOmega * samplesPerSweep);
+  const samplesFromPixels = Math.max(4000, Math.ceil(rect.w * dpr * 4));
+  const OOM_MAX_SAMPLES = 4000000;
+  const nActiveSamples =
+    activeSpan > 1e-12
+      ? Math.min(OOM_MAX_SAMPLES, Math.max(samplesFromK, samplesFromOmega, samplesFromPixels))
+      : 0;
+
+  const strokeSegment = (x0, x1, count) => {
+    const n = Math.max(2, Math.floor(count));
+    const segSpan = Math.max(x1 - x0, 1e-12);
+    const dxSeg = segSpan / (n - 1);
+    const ys = typeof m.evalColoringRange === "function" ? m.evalColoringRange(x0, x1, n) : null;
+
+    plotCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    plotCtx.save();
+    plotCtx.beginPath();
+    plotCtx.rect(rect.x, rect.y, rect.w, rect.h);
+    plotCtx.clip();
+    plotCtx.globalAlpha = strokeAlpha;
+    plotCtx.strokeStyle = "#5b4bdb";
+    plotCtx.lineWidth = lineWidth;
+    plotCtx.lineCap = "butt";
+    plotCtx.lineJoin = "bevel";
+    plotCtx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const xv = x0 + i * dxSeg;
+      const yv = ys ? ys[i] : m.evalColoring(xv);
+      const pt = dataToScreen(xv, yv);
+      if (i === 0) plotCtx.moveTo(pt.x, pt.y);
+      else plotCtx.lineTo(pt.x, pt.y);
+    }
+    plotCtx.stroke();
+    plotCtx.restore();
+  };
+
+  if (nActiveSamples === 0) {
+    strokeSegment(xMin, xMax, 64);
+    return;
+  }
+
+  if (drawMinX > xMin + 1e-12) {
+    strokeSegment(xMin, drawMinX, 64);
+  }
+  if (xMax > drawMaxX + 1e-12) {
+    strokeSegment(drawMaxX, xMax, 64);
+  }
+
+  const CHUNK_SIZE = 32768;
+  const dxActive = activeSpan / (nActiveSamples - 1);
+
+  if (nActiveSamples <= 120000) {
+    let chunkStart = 0;
+    while (chunkStart < nActiveSamples - 1) {
+      const chunkEnd = Math.min(nActiveSamples - 1, chunkStart + CHUNK_SIZE - 1);
+      strokeSegment(
+        drawMinX + chunkStart * dxActive,
+        drawMinX + chunkEnd * dxActive,
+        chunkEnd - chunkStart + 1,
+      );
+      chunkStart = chunkEnd;
+    }
+    return;
+  }
+
+  let chunkStart = 0;
+  const renderNextBatch = () => {
+    if (token !== state.renderToken) {
+      return;
+    }
+    state.renderRafId = null;
+    const t0 = performance.now();
+    while (chunkStart < nActiveSamples - 1) {
+      const chunkEnd = Math.min(nActiveSamples - 1, chunkStart + CHUNK_SIZE - 1);
+      strokeSegment(
+        drawMinX + chunkStart * dxActive,
+        drawMinX + chunkEnd * dxActive,
+        chunkEnd - chunkStart + 1,
+      );
+      chunkStart = chunkEnd;
+      if (performance.now() - t0 >= 24) {
+        break;
+      }
+    }
+    if (chunkStart < nActiveSamples - 1) {
+      state.renderRafId = requestAnimationFrame(renderNextBatch);
+    }
+  };
+  renderNextBatch();
 }
 
 function resetView(redraw = true) {
   const rect = getPlotRect();
-  if (state.points.length === 0) {
-    state.centerX = 0;
-    state.centerY = 0;
-    state.pixelsPerUnit = Math.max(Math.min(rect.w, rect.h) / 20, 1e-4);
+  let bounds = null;
+  if (state.modelResult) {
+    bounds = {
+      xMin: state.modelResult.xMin,
+      xMax: state.modelResult.xMax,
+      yMin: state.modelResult.yBot,
+      yMax: state.modelResult.yTop,
+    };
+  } else if (state.sourceKind === "image" && state.extracted?.stats) {
+    bounds = state.extracted.stats;
+  } else if (state.sourceKind === "image" && state.currentMaskBounds) {
+    bounds = state.currentMaskBounds;
   } else {
-    let xMin = Infinity;
-    let xMax = -Infinity;
-    let yMin = Infinity;
-    let yMax = -Infinity;
-    for (const [x, y] of state.points) {
-      if (x < xMin) xMin = x;
-      if (x > xMax) xMax = x;
-      if (y < yMin) yMin = y;
-      if (y > yMax) yMax = y;
-    }
-    const xSpan = Math.max(xMax - xMin, 2);
-    const ySpan = Math.max(yMax - yMin, 2);
-    state.centerX = 0.5 * (xMin + xMax);
-    state.centerY = 0.5 * (yMin + yMax);
-    state.pixelsPerUnit = Math.max(Math.min(rect.w / (xSpan * 1.3), rect.h / (ySpan * 1.3)), 1e-4);
+    bounds = state.paintFrameBounds || currentDefaultBounds();
   }
+
+  const xSpan = Math.max(bounds.xMax - bounds.xMin, 2);
+  const ySpan = Math.max(bounds.yMax - bounds.yMin, 2);
+  state.centerX = 0.5 * (bounds.xMin + bounds.xMax);
+  state.centerY = 0.5 * (bounds.yMin + bounds.yMax);
+  state.pixelsPerUnit = Math.max(Math.min(rect.w / (xSpan * 1.25), rect.h / (ySpan * 1.25)), 1e-4);
+  updateBrushCursor();
   if (redraw) {
     drawCanvas();
   }
 }
 
-function getIdleCursor(mode) {
-  if (mode === "add") return "crosshair";
-  if (mode === "move") return "grab";
-  return "default";
+function updateDisplayedFormula() {
+  if (!state.modelResult) {
+    state.formulaText = "";
+    formulaOutput.value = "";
+    return;
+  }
+  const fmt = selectFormat.value;
+  state.formulaText = formatMeshFormula(state.modelResult, fmt, 4, "f");
+  formulaOutput.value = state.formulaText;
 }
 
-function setMode(mode) {
-  state.mode = mode;
-  for (const radio of modeRadios) {
-    radio.checked = radio.value === mode;
+function readParamOverrides() {
+  let kVal = null;
+  if (!state.autoK) {
+    kVal = Number(inputK.value);
+    if (!Number.isFinite(kVal) || kVal <= 0) {
+      throw new Error("k（波の細かさ）には正の数値を入力してください。");
+    }
   }
-  canvas.style.cursor = getIdleCursor(mode);
-  if (mode === "add") {
-    setStatus("「点を打つ」モード: 左クリックで追加、右クリックで近くの点を削除します。");
-  } else if (mode === "move") {
-    setStatus("「点を移動」モード: 左ドラッグで点全体を上下左右に移動します（Shiftを押しながらで縦・横のみに移動）。");
-  } else if (state.points.length < 3) {
-    setStatus("「曲線で分ける」モード: まず点を3つ以上用意してください。");
-  } else if (selectEndpointMode.value === "split") {
-    setStatus("「曲線で分ける」モード: 上側と下側を分けるようにマウスドラッグで仕切り線を引いてください。");
+
+  let omegaVal = null;
+  if (!state.autoOmega) {
+    omegaVal = Number(inputOmega.value);
+    if (!Number.isFinite(omegaVal) || omegaVal <= 0) {
+      throw new Error("ω（メッシュ切替）には正の数値を入力してください。");
+    }
+  }
+
+  let betaVal = null;
+  if (!state.autoBeta) {
+    betaVal = Number(inputBeta.value);
+    if (!Number.isFinite(betaVal) || betaVal <= 0) {
+      throw new Error("β（切替の鋭さ）には正の数値を入力してください。");
+    }
+  }
+
+  const y0Val = Number(inputY0.value);
+  if (!Number.isFinite(y0Val)) {
+    throw new Error("収束値 y₀ には数値を入力してください。");
+  }
+
+  return { k: kVal, omega: omegaVal, beta: betaVal, y0: y0Val };
+}
+
+function captureSnapshot() {
+  return {
+    sourceKind: state.sourceKind,
+    sourceName: state.sourceName,
+    sourceImage: state.sourceImage,
+    paintMask: state.sourceKind === "brush" ? new Uint8Array(state.paintMask) : null,
+    paintWidth: state.paintWidth,
+    paintHeight: state.paintHeight,
+    defaultCanvasWidth: state.defaultCanvasWidth,
+    defaultCanvasHeight: state.defaultCanvasHeight,
+    paintFrameBounds: { ...state.paintFrameBounds },
+    currentMaskBounds: { ...state.currentMaskBounds },
+    placement: state.placement ? { ...state.placement } : null,
+    threshold: state.threshold,
+    invert: state.invert,
+    detail: state.detail,
+    customCells: state.customCells,
+    y0Value: state.y0Value,
+    autoK: state.autoK,
+    kValue: state.kValue,
+    autoOmega: state.autoOmega,
+    omegaValue: state.omegaValue,
+    autoBeta: state.autoBeta,
+    betaValue: state.betaValue,
+    hasConverted: Boolean(state.modelResult) && !state.isDirty,
+    isDirty: state.isDirty,
+  };
+}
+
+function applySnapshot(snap) {
+  state.sourceKind = snap.sourceKind;
+  state.sourceName = snap.sourceName;
+  state.sourceImage = snap.sourceImage;
+  const dw = Number(snap.defaultCanvasWidth) || DEFAULT_CANVAS_W;
+  const dh = Number(snap.defaultCanvasHeight) || DEFAULT_CANVAS_H;
+  state.defaultCanvasWidth = dw;
+  state.defaultCanvasHeight = dh;
+  const fallbackPx = computePaintPixelSize(dw, dh);
+  const pw = Math.max(1, Math.floor(Number(snap.paintWidth) || fallbackPx.width));
+  const ph = Math.max(1, Math.floor(Number(snap.paintHeight) || fallbackPx.height));
+  state.paintWidth = pw;
+  state.paintHeight = ph;
+  state.paintMask = snap.paintMask ? new Uint8Array(snap.paintMask) : new Uint8Array(pw * ph);
+  state.paintFrameBounds = snap.paintFrameBounds ? { ...snap.paintFrameBounds } : defaultBounds(dw, dh);
+  state.currentMaskBounds = { ...snap.currentMaskBounds };
+  state.placement = snap.placement ? { ...snap.placement } : null;
+
+  state.threshold = snap.threshold;
+  state.invert = snap.invert;
+  state.detail = snap.detail;
+  state.customCells = snap.customCells;
+  state.y0Value = snap.y0Value;
+  state.autoK = snap.autoK;
+  state.kValue = snap.kValue;
+  state.autoOmega = snap.autoOmega;
+  state.omegaValue = snap.omegaValue;
+  state.autoBeta = snap.autoBeta;
+  state.betaValue = snap.betaValue;
+  state.isDirty = Boolean(snap.isDirty);
+
+  imgThreshold.value = String(snap.threshold);
+  imgInvert.checked = snap.invert;
+  imgDetail.value = snap.detail;
+  imgCustomCells.value = String(snap.customCells);
+  inputY0.value = snap.y0Value;
+  chkAutoK.checked = snap.autoK;
+  inputK.value = snap.kValue;
+  chkAutoOmega.checked = snap.autoOmega;
+  inputOmega.value = snap.omegaValue;
+  chkAutoBeta.checked = snap.autoBeta;
+  inputBeta.value = snap.betaValue;
+
+  if (state.sourceKind === "brush") {
+    syncPaintCanvasFromMask(state.paintMask, pw, ph);
+    imageMaskCtx.clearRect(0, 0, imageMaskCanvas.width, imageMaskCanvas.height);
+  } else if (state.sourceKind === "image") {
+    resizePaintBufferEmpty(pw, ph);
+    syncImageMaskCanvas();
   } else {
-    setStatus("「曲線で分ける」モード: 緑の左端★から右端★へマウスをドラッグして仕切り線を引いてください。");
+    resizePaintBufferEmpty(pw, ph);
+    imageMaskCtx.clearRect(0, 0, imageMaskCanvas.width, imageMaskCanvas.height);
   }
+
+  if (snap.hasConverted && state.sourceKind !== "none") {
+    const ok = convertAndGenerate({ pushHistory: false, autoResetView: false });
+    if (ok) {
+      syncUIControls();
+      syncCanvasSizeInputs(true);
+      return;
+    }
+  }
+
+  state.baseExtracted = null;
+  state.extracted = null;
+  state.modelResult = null;
+  state.formulaText = "";
+  formulaOutput.value = "";
+  syncUIControls();
+  syncCanvasSizeInputs(true);
   drawCanvas();
+}
+
+function mapFrameExtracted(rawExtracted, frameBounds) {
+  const fb = frameBounds || currentDefaultBounds();
+  const st = rawExtracted.stats;
+  const rawBounds = st.maskBounds || defaultBounds();
+  const rawW = Math.max(rawBounds.xMax - rawBounds.xMin, 1e-6);
+  const rawH = Math.max(rawBounds.yMax - rawBounds.yMin, 1e-6);
+  const rawCx = 0.5 * (rawBounds.xMin + rawBounds.xMax);
+  const rawCy = 0.5 * (rawBounds.yMin + rawBounds.yMax);
+
+  const fbW = Math.max(fb.xMax - fb.xMin, 1e-6);
+  const fbH = Math.max(fb.yMax - fb.yMin, 1e-6);
+  const fCx = 0.5 * (fb.xMin + fb.xMax);
+  const fCy = 0.5 * (fb.yMin + fb.yMax);
+
+  const sx = fbW / rawW;
+  const sy = fbH / rawH;
+  if (
+    Math.abs(sx - 1) < 1e-9 &&
+    Math.abs(sy - 1) < 1e-9 &&
+    Math.abs(fCx - rawCx) < 1e-9 &&
+    Math.abs(fCy - rawCy) < 1e-9
+  ) {
+    return rawExtracted;
+  }
+  const origW = Math.max(st.xMax - st.xMin, 0);
+  const origH = Math.max(st.yMax - st.yMin, 0);
+  const origCx = 0.5 * (st.xMin + st.xMax);
+  const origCy = 0.5 * (st.yMin + st.yMax);
+  return transformExtractedCells(rawExtracted, {
+    centerX: fCx + (origCx - rawCx) * sx,
+    centerY: fCy + (origCy - rawCy) * sy,
+    width: origW > 1e-12 ? origW * sx : null,
+    height: origH > 1e-12 ? origH * sy : null,
+    keepAspect: false,
+  });
+}
+
+function applyModelToState(extracted, params) {
+  const model = buildImageMeshColoringModel(extracted.cells, params);
+  state.extracted = extracted;
+  state.currentMaskBounds = { ...extracted.stats.maskBounds };
+  state.modelResult = model;
+  state.isDirty = false;
+
+  if (state.autoK) {
+    inputK.value = String(model.k);
+    state.kValue = inputK.value;
+  }
+  if (state.autoOmega) {
+    inputOmega.value = String(model.omega);
+    state.omegaValue = inputOmega.value;
+  }
+  if (state.autoBeta) {
+    inputBeta.value = String(model.beta);
+    state.betaValue = inputBeta.value;
+  }
+
+  updateDisplayedFormula();
+  return model;
+}
+
+function convertAndGenerate({ pushHistory = true, autoResetView = false } = {}) {
+  if (state.sourceKind === "none") {
+    setStatus("「画像を開く」または「黒ブラシ」で絵を用意してください。");
+    return false;
+  }
+
+  let params;
+  try {
+    params = readParamOverrides();
+  } catch (err) {
+    setStatus(err.message);
+    return false;
+  }
+
+  const prev = pushHistory ? captureSnapshot() : null;
+  const maxCells = getMaxCellsForDetail(state.detail, state.customCells);
+
+  let applied;
+  try {
+    if (state.sourceKind === "image" && state.sourceImage) {
+      const { width, height, luminance } = state.sourceImage;
+      const mask = buildMaskFromLuminance(luminance, state.threshold, state.invert);
+      const raw = extractMeshCellsFromMask(mask, width, height, { maxCells, preserveFrame: false });
+      state.baseExtracted = raw;
+      applied = state.placement
+        ? transformExtractedCells(raw, { ...state.placement, keepAspect: false })
+        : raw;
+      syncImageMaskCanvas();
+    } else {
+      state.paintMask = readMaskFromPaintCanvas();
+      if (!maskHasInk(state.paintMask)) {
+        throw new Error("黒ブラシで何か描いてから「関数を生成」を押してください。");
+      }
+      const raw = extractMeshCellsFromMask(state.paintMask, state.paintWidth, state.paintHeight, {
+        maxCells,
+        preserveFrame: true,
+      });
+      applied = mapFrameExtracted(raw, state.paintFrameBounds);
+      state.baseExtracted = applied;
+    }
+  } catch (err) {
+    setStatus(err.message);
+    return false;
+  }
+
+  let model;
+  try {
+    model = applyModelToState(applied, params);
+  } catch (err) {
+    setStatus(err.message);
+    return false;
+  }
+
+  if (pushHistory && prev) {
+    history.push(prev);
+  }
+  if (autoResetView) {
+    resetView(false);
+  }
+
+  syncUIControls();
+  drawCanvas();
+
+  const st = applied.stats;
+  const label = state.sourceKind === "image" ? state.sourceName : "手描き";
+  setStatus(
+    `${label}: ${st.cellCount} セル / ${st.gaussianCount} ガウス項 → y = f(x) を生成しました（k=${model.k}, ω=${model.omega}, β=${model.beta}）`,
+  );
+  return true;
+}
+
+function applyPlacementTransform(transformOpts, statusMessage) {
+  if (!state.extracted?.stats || state.sourceKind === "none") {
+    syncPlacementInputs();
+    return "unchanged";
+  }
+
+  let params;
+  try {
+    params = readParamOverrides();
+  } catch (err) {
+    setStatus(err.message);
+    syncPlacementInputs();
+    return "invalid";
+  }
+
+  const prev = captureSnapshot();
+  let transformed;
+  try {
+    transformed = transformExtractedCells(state.extracted, transformOpts);
+  } catch (err) {
+    setStatus(err.message);
+    syncPlacementInputs();
+    return "invalid";
+  }
+
+  const stOld = state.extracted.stats;
+  const origCx = 0.5 * (stOld.xMin + stOld.xMax);
+  const origCy = 0.5 * (stOld.yMin + stOld.yMax);
+
+  const stNew = transformed.stats;
+  const newW = Math.max(stNew.xMax - stNew.xMin, 0);
+  const newH = Math.max(stNew.yMax - stNew.yMin, 0);
+  const noChange =
+    Math.abs(transformed.scaleX - 1) <= 1e-9 &&
+    Math.abs(transformed.scaleY - 1) <= 1e-9 &&
+    Math.abs(transformed.centerX - origCx) <= 1e-9 &&
+    Math.abs(transformed.centerY - origCy) <= 1e-9;
+  if (noChange) {
+    syncPlacementInputs();
+    return "unchanged";
+  }
+
+  let model;
+  try {
+    model = buildImageMeshColoringModel(transformed.cells, params);
+  } catch (err) {
+    setStatus(err.message);
+    syncPlacementInputs();
+    return "invalid";
+  }
+
+  if (state.sourceKind === "brush" || state.sourceKind === "image") {
+    const fb = state.paintFrameBounds || currentDefaultBounds();
+    const tx = (x) => transformed.centerX + (x - origCx) * transformed.scaleX;
+    const ty = (y) => transformed.centerY + (y - origCy) * transformed.scaleY;
+    state.paintFrameBounds = {
+      xMin: tx(fb.xMin),
+      xMax: tx(fb.xMax),
+      yMin: ty(fb.yMin),
+      yMax: ty(fb.yMax),
+    };
+  }
+
+  state.placement = {
+    centerX: transformed.centerX,
+    centerY: transformed.centerY,
+    width: newW,
+    height: newH,
+  };
+  state.extracted = transformed;
+  state.currentMaskBounds = { ...stNew.maskBounds };
+  state.modelResult = model;
+  state.isDirty = false;
+
+  if (state.autoK) {
+    inputK.value = String(model.k);
+    state.kValue = inputK.value;
+  }
+  if (state.autoOmega) {
+    inputOmega.value = String(model.omega);
+    state.omegaValue = inputOmega.value;
+  }
+  if (state.autoBeta) {
+    inputBeta.value = String(model.beta);
+    state.betaValue = inputBeta.value;
+  }
+  updateDisplayedFormula();
+
+  const bounds = getViewBounds();
+  const outOfView =
+    stNew.xMax < bounds.xMin ||
+    stNew.xMin > bounds.xMax ||
+    stNew.yMax < bounds.yMin ||
+    stNew.yMin > bounds.yMax;
+  if (outOfView) {
+    resetView(false);
+  }
+
+  history.push(prev);
+  syncUIControls();
+  drawCanvas();
+  setStatus(statusMessage(transformed, newW, newH));
+  return "applied";
+}
+
+function applyPositionFromInputs() {
+  if (!state.extracted?.stats) {
+    syncPlacementInputs();
+    return "unchanged";
+  }
+  const rawX = inputPosX.value.trim();
+  const rawY = inputPosY.value.trim();
+  const tx = Number(rawX);
+  const ty = Number(rawY);
+  if (rawX === "" || rawY === "" || !Number.isFinite(tx) || !Number.isFinite(ty)) {
+    setStatus("位置（中心） (x, y) には数値を入力してください。");
+    syncPlacementInputs();
+    return "invalid";
+  }
+  return applyPlacementTransform(
+    { centerX: tx, centerY: ty },
+    (tr) => `絵の位置（中心）を (${formatCompactNumber(tr.centerX)}, ${formatCompactNumber(tr.centerY)}) に移動しました。`,
+  );
+}
+
+function applySizeFromInput(axis) {
+  if (!state.extracted?.stats) {
+    syncPlacementInputs();
+    return "unchanged";
+  }
+  const raw = (axis === "w" ? inputSizeW : inputSizeH).value.trim();
+  const val = Number(raw);
+  if (raw === "" || !Number.isFinite(val) || val <= 0) {
+    setStatus("サイズ（幅・高さ）には 0 より大きい数値を入力してください。");
+    syncPlacementInputs();
+    return "invalid";
+  }
+  const keepAspect = chkLockAspect.checked;
+  const opts = axis === "w" ? { width: val, keepAspect } : { height: val, keepAspect };
+  return applyPlacementTransform(
+    opts,
+    (_tr, w, h) => `絵のサイズを 幅 ${formatCompactNumber(w)} × 高さ ${formatCompactNumber(h)} に変更しました。`,
+  );
+}
+
+function applyCanvasSizeFromInputs() {
+  const rawW = inputCanvasW.value.trim();
+  const rawH = inputCanvasH.value.trim();
+  const newW = Number(rawW);
+  const newH = Number(rawH);
+  if (
+    rawW === "" ||
+    rawH === "" ||
+    !Number.isFinite(newW) ||
+    !Number.isFinite(newH) ||
+    newW <= 0 ||
+    newH <= 0
+  ) {
+    setStatus("キャンバスサイズ（幅・高さ）には 0 より大きい数値を入力してください。");
+    syncCanvasSizeInputs(true);
+    return "invalid";
+  }
+
+  const oldFb = state.paintFrameBounds || currentDefaultBounds();
+  const oldW = Math.max(oldFb.xMax - oldFb.xMin, 1e-6);
+  const oldH = Math.max(oldFb.yMax - oldFb.yMin, 1e-6);
+  if (Math.abs(newW - oldW) <= 1e-9 && Math.abs(newH - oldH) <= 1e-9) {
+    syncCanvasSizeInputs(true);
+    return "unchanged";
+  }
+
+  const prev = captureSnapshot();
+  const cx = 0.5 * (oldFb.xMin + oldFb.xMax);
+  const cy = 0.5 * (oldFb.yMin + oldFb.yMax);
+  const newFb = {
+    xMin: cx - 0.5 * newW,
+    xMax: cx + 0.5 * newW,
+    yMin: cy - 0.5 * newH,
+    yMax: cy + 0.5 * newH,
+  };
+  const { width: newPW, height: newPH } = computePaintPixelSize(newW, newH);
+  state.defaultCanvasWidth = newW;
+  state.defaultCanvasHeight = newH;
+
+  if (state.sourceKind === "brush") {
+    const tempCanvas = document.createElement("canvas");
+    tempCanvas.width = state.paintWidth;
+    tempCanvas.height = state.paintHeight;
+    const tempCtx = tempCanvas.getContext("2d");
+    tempCtx.drawImage(paintCanvas, 0, 0);
+
+    paintCanvas.width = newPW;
+    paintCanvas.height = newPH;
+    paintCtx.clearRect(0, 0, newPW, newPH);
+    paintCtx.save();
+    paintCtx.imageSmoothingEnabled = true;
+    const dstX0 = ((oldFb.xMin - newFb.xMin) / newW) * newPW;
+    const dstY0 = ((newFb.yMax - oldFb.yMax) / newH) * newPH;
+    const dstW = (oldW / newW) * newPW;
+    const dstH = (oldH / newH) * newPH;
+    paintCtx.drawImage(tempCanvas, dstX0, dstY0, dstW, dstH);
+    paintCtx.restore();
+
+    state.paintWidth = newPW;
+    state.paintHeight = newPH;
+    state.paintMask = readMaskFromPaintCanvas();
+    syncPaintCanvasFromMask(state.paintMask, newPW, newPH);
+    state.paintFrameBounds = newFb;
+    state.currentMaskBounds = { ...newFb };
+    if ((newW < oldW - 1e-9 || newH < oldH - 1e-9) && state.modelResult) {
+      state.isDirty = true;
+    }
+  } else {
+    resizePaintBufferEmpty(newPW, newPH);
+    state.paintFrameBounds = newFb;
+    if (state.sourceKind === "none") {
+      state.currentMaskBounds = { ...newFb };
+    }
+  }
+
+  {
+    const bounds = getViewBounds();
+    const overflowsView =
+      newFb.xMin < bounds.xMin ||
+      newFb.xMax > bounds.xMax ||
+      newFb.yMin < bounds.yMin ||
+      newFb.yMax > bounds.yMax;
+    if (overflowsView || state.sourceKind === "none") {
+      resetView(false);
+    }
+  }
+
+  history.push(prev);
+  syncUIControls();
+  syncCanvasSizeInputs(true);
+  drawCanvas();
+  setStatus(
+    `手描きキャンバスサイズを 幅 ${formatCompactNumber(newW)} × 高さ ${formatCompactNumber(newH)} に変更しました。`,
+  );
+  return "applied";
+}
+
+function loadImageFromDataUrl(dataUrl, fileName) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const maxDim = 320;
+      const scale = Math.min(1.0, maxDim / Math.max(img.width, img.height, 1));
+      const w = Math.max(4, Math.round(img.width * scale));
+      const h = Math.max(4, Math.round(img.height * scale));
+      const workCanvas = document.createElement("canvas");
+      workCanvas.width = w;
+      workCanvas.height = h;
+      const wCtx = workCanvas.getContext("2d");
+      wCtx.fillStyle = "#ffffff";
+      wCtx.fillRect(0, 0, w, h);
+      wCtx.drawImage(img, 0, 0, w, h);
+      const rgba = wCtx.getImageData(0, 0, w, h).data;
+      const luminance = new Uint8Array(w * h);
+      for (let i = 0; i < w * h; i++) {
+        const p = i * 4;
+        const a = rgba[p + 3] / 255;
+        const gray = 0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2];
+        luminance[i] = Math.round(a * gray + (1 - a) * 255);
+      }
+
+      const prev = captureSnapshot();
+      state.placement = null;
+      state.sourceKind = "image";
+      state.sourceName = fileName;
+      state.sourceImage = { fileName, width: w, height: h, luminance };
+      state.currentMaskBounds = computeImageMaskBounds(w, h, luminance);
+      state.paintFrameBounds = { ...state.currentMaskBounds };
+      const { width: pw, height: ph } = computePaintPixelSize(
+        state.paintFrameBounds.xMax - state.paintFrameBounds.xMin,
+        state.paintFrameBounds.yMax - state.paintFrameBounds.yMin,
+      );
+      resizePaintBufferEmpty(pw, ph);
+      state.isDirty = true;
+      state.baseExtracted = null;
+      state.extracted = null;
+      state.modelResult = null;
+      state.formulaText = "";
+      formulaOutput.value = "";
+      if (state.autoK) {
+        inputK.value = "";
+        state.kValue = "";
+      }
+      if (state.autoOmega) {
+        inputOmega.value = "";
+        state.omegaValue = "";
+      }
+      if (state.autoBeta) {
+        inputBeta.value = "";
+        state.betaValue = "";
+      }
+      state.visibility.underlay = true;
+      state.visibility.fill = true;
+      syncImageMaskCanvas();
+
+      // Switch to view mode so imported image underlay is immediately navigable
+      if (state.mode !== "view") {
+        setMode("view");
+      }
+
+      history.push(prev);
+      resetView(false);
+      syncUIControls();
+      drawCanvas();
+      setStatus(`「${fileName}」を読み込みました。しきい値や反転を調整し、「関数を生成」(Enter) で数式に変換できます。`);
+      resolve();
+    };
+    img.onerror = () => reject(new Error("画像を読み込めませんでした。"));
+    img.src = dataUrl;
+  });
+}
+
+function openImageFilePicker() {
+  if (window.electronAPI && typeof window.electronAPI.openImageFile === "function") {
+    window.electronAPI
+      .openImageFile()
+      .then((res) => {
+        if (!res.canceled) {
+          return loadImageFromDataUrl(res.dataUrl, res.fileName);
+        }
+        return undefined;
+      })
+      .catch((err) => setStatus(err.message));
+    return;
+  }
+  imageFileFallback.value = "";
+  imageFileFallback.click();
+}
+
+function setMode(newMode) {
+  state.mode = newMode;
+  for (const radio of modeRadios) {
+    radio.checked = radio.value === newMode;
+  }
+  if ((newMode === "draw" || newMode === "erase") && !state.visibility.underlay) {
+    state.visibility.underlay = true;
+  }
+  syncLegendFromState();
+  drawOverlayCanvas();
+  syncUIControls();
+  if (newMode === "draw") {
+    setStatus("黒ブラシ: ドラッグで黒く描き、終了後に「関数を生成」(Enter) を押してください。");
+  } else if (newMode === "erase") {
+    setStatus("消しゴム: ドラッグで描いた線を消去できます。右ドラッグで画面移動も可能です。");
+  } else {
+    setStatus("表示・移動: ドラッグで移動、ホイールで拡大・縮小できます。");
+  }
+}
+
+function paintStrokeSegment(fromPt, toPt, isErase) {
+  paintCtx.save();
+  paintCtx.globalCompositeOperation = isErase ? "destination-out" : "source-over";
+  paintCtx.strokeStyle = "#181c24";
+  paintCtx.fillStyle = "#181c24";
+  paintCtx.lineWidth = state.brushSize;
+  paintCtx.lineCap = "round";
+  paintCtx.lineJoin = "round";
+
+  const dx = toPt.px - fromPt.px;
+  const dy = toPt.py - fromPt.py;
+  if (Math.hypot(dx, dy) < 0.25) {
+    paintCtx.beginPath();
+    paintCtx.arc(toPt.px, toPt.py, state.brushSize * 0.5, 0, Math.PI * 2);
+    paintCtx.fill();
+  } else {
+    paintCtx.beginPath();
+    paintCtx.moveTo(fromPt.px, fromPt.py);
+    paintCtx.lineTo(toPt.px, toPt.py);
+    paintCtx.stroke();
+  }
+  paintCtx.restore();
+}
+
+function finishBrushStroke() {
+  if (!state.isPainting) return;
+  state.isPainting = false;
+  state.lastPaintPt = null;
+  state.paintMask = readMaskFromPaintCanvas();
+  state.isDirty = true;
+  if (state.preStrokeSnapshot) {
+    history.push(state.preStrokeSnapshot);
+    state.preStrokeSnapshot = null;
+  }
+  syncUIControls();
+  drawOverlayCanvas();
+  setStatus("描画を更新しました。「関数を生成」(Enter) を押すと1本の数式に変換します。");
+}
+
+function performUndo() {
+  const prev = history.undo(captureSnapshot());
+  if (!prev) return;
+  applySnapshot(prev);
+  setStatus("1つ前の状態に戻しました。");
+}
+
+function performRedo() {
+  const next = history.redo(captureSnapshot());
+  if (!next) return;
+  applySnapshot(next);
+  setStatus("操作をやり直しました。");
 }
 
 async function writeClipboard(text) {
@@ -529,496 +1672,58 @@ async function writeClipboard(text) {
     return;
   }
   if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-    await navigator.clipboard.writeText(text);
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Fallback to execCommand copy on non-HTTPS origins or restricted contexts
+    }
+  }
+  const ta = document.createElement("textarea");
+  ta.value = String(text ?? "");
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.left = "-9999px";
+  ta.style.top = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  ta.setSelectionRange(0, ta.value.length);
+  let copied = false;
+  try {
+    copied = document.execCommand("copy");
+  } finally {
+    document.body.removeChild(ta);
+  }
+  if (copied) {
     return;
   }
   throw new Error("クリップボードAPIが利用できません。");
 }
 
-function readParamOverrides(split) {
-  let sigmaVal = null;
-  if (!chkAutoSigma.checked) {
-    sigmaVal = Number(inputSigma.value);
-    if (!Number.isFinite(sigmaVal) || sigmaVal <= 0) {
-      throw new Error("σ には正の数値を入力してください。");
-    }
-  }
-
-  let kVal;
-  if (chkAutoK.checked) {
-    kVal = estimateK(split.curveX[0], split.curveX[split.curveX.length - 1]);
-    inputK.value = String(kVal);
-  } else {
-    kVal = Number(inputK.value);
-    if (!Number.isFinite(kVal) || kVal <= 0) {
-      throw new Error("k には正の数値を入力してください。");
-    }
-  }
-
-  const rawY0 = inputY0.value.trim();
-  const y0Val = Number(rawY0);
-  if (rawY0 === "" || !Number.isFinite(y0Val)) {
-    throw new Error("収束値 y₀ には数値を入力してください。");
-  }
-
-  return { sigmaVal, kVal, y0Val };
-}
-
-const TARGET_LABELS = { f: "f(x)", u: "U(x)", l: "L(x)" };
-const history = createHistory(100);
-
-function updateUndoButtonState() {
-  btnUndo.disabled = !history.canUndo();
-  btnRedo.disabled = !history.canRedo();
-}
-
-function syncCenterInputs(offsetDx = 0, offsetDy = 0) {
-  const center = getPointsCenter(state.points);
-  if (!center) {
-    inputCenterX.value = "";
-    inputCenterY.value = "";
-    inputCenterX.disabled = true;
-    inputCenterY.disabled = true;
-    return;
-  }
-  inputCenterX.disabled = false;
-  inputCenterY.disabled = false;
-  inputCenterX.value = String(Number((center.x + offsetDx).toFixed(3)));
-  inputCenterY.value = String(Number((center.y + offsetDy).toFixed(3)));
-}
-
-function formatCompactNumber(val) {
-  if (Math.abs(val) < 1e-12) {
-    return "0";
-  }
-  if (Math.abs(val) >= 0.01) {
-    return String(Number(val.toFixed(3)));
-  }
-  return String(Number(val.toPrecision(4)));
-}
-
-function syncSizeInputs() {
-  const size = getPointsSize(state.points);
-  if (!size || state.points.length < 2) {
-    inputSizeW.value = "";
-    inputSizeH.value = "";
-    inputSizeW.disabled = true;
-    inputSizeH.disabled = true;
-    return;
-  }
-  inputSizeW.disabled = size.width <= 1e-12;
-  inputSizeH.disabled = size.height <= 1e-12;
-  inputSizeW.value = formatCompactNumber(size.width);
-  inputSizeH.value = formatCompactNumber(size.height);
-}
-
-function captureSnapshot() {
-  return {
-    points: state.points.map(([x, y]) => [x, y]),
-    lastRawCurve: state.lastRawCurve ? state.lastRawCurve.map(([x, y]) => [x, y]) : null,
-    hasSplit: Boolean(state.splitResult),
-    mode: state.mode,
-    endpointMode: state.endpointMode,
-    useWindow: state.useWindow,
-    y0Value: state.y0Value,
-    autoSigma: chkAutoSigma.checked,
-    sigmaValue: inputSigma.value,
-    autoK: chkAutoK.checked,
-    kValue: inputK.value,
-    centerX: state.centerX,
-    centerY: state.centerY,
-    pixelsPerUnit: state.pixelsPerUnit,
-  };
-}
-
-function restoreSnapshot(snap) {
-  state.points = snap.points.map(([x, y]) => [x, y]);
-  state.lastRawCurve = snap.lastRawCurve ? snap.lastRawCurve.map(([x, y]) => [x, y]) : null;
-  state.mode = snap.mode;
-  for (const radio of modeRadios) {
-    radio.checked = radio.value === snap.mode;
-  }
-  canvas.style.cursor = getIdleCursor(snap.mode);
-
-  state.endpointMode = snap.endpointMode;
-  selectEndpointMode.value = snap.endpointMode;
-  state.useWindow = snap.useWindow;
-  chkWindow.checked = snap.useWindow;
-  state.y0Value = snap.y0Value ?? "0";
-  inputY0.value = state.y0Value;
-
-  chkAutoSigma.checked = snap.autoSigma;
-  inputSigma.value = snap.sigmaValue;
-  chkAutoK.checked = snap.autoK;
-  inputK.value = snap.kValue;
-  syncParamEntryStates();
-
-  state.centerX = snap.centerX;
-  state.centerY = snap.centerY;
-  state.pixelsPerUnit = snap.pixelsPerUnit;
-
-  if (snap.hasSplit && state.lastRawCurve && state.points.length >= 3) {
+function loadImageFile(file, fallbackName = "画像.png") {
+  if (!file) return;
+  const name = file.name || fallbackName;
+  const reader = new FileReader();
+  reader.onload = async () => {
     try {
-      state.splitResult = splitPointsByCurve(state.points, state.lastRawCurve, {
-        endpointMode: state.endpointMode,
-      });
-      if (!generateFormula()) {
-        state.splitResult = null;
-        state.modelResult = null;
-        refreshFormulaOutput();
-      }
-    } catch {
-      state.splitResult = null;
-      state.modelResult = null;
-      refreshFormulaOutput();
+      await loadImageFromDataUrl(String(reader.result), name);
+    } catch (err) {
+      setStatus(err.message);
     }
-  } else {
-    state.splitResult = null;
-    state.modelResult = null;
-    refreshFormulaOutput();
-  }
-
-  syncCenterInputs();
-  syncSizeInputs();
-  drawCanvas();
-  updateUndoButtonState();
+  };
+  reader.onerror = () => setStatus("画像ファイルを読み込めませんでした。");
+  reader.readAsDataURL(file);
 }
 
-function performUndo() {
-  const prev = history.undo(captureSnapshot());
-  if (!prev) {
-    setStatus("これ以上戻せる操作がありません。");
-    updateUndoButtonState();
-    return;
-  }
-  restoreSnapshot(prev);
-  setStatus(`1つ前の状態に戻しました（残り ${state.points.length} 点）。`);
-}
+// Toolbar & UI Events
+btnOpenImage.addEventListener("click", openImageFilePicker);
 
-function performRedo() {
-  const next = history.redo(captureSnapshot());
-  if (!next) {
-    setStatus("やり直せる操作がありません。");
-    updateUndoButtonState();
-    return;
-  }
-  restoreSnapshot(next);
-  setStatus(`操作をやり直しました（合計 ${state.points.length} 点）。`);
-}
-
-function refreshFormulaOutput() {
-  if (!state.modelResult) {
-    state.formulaText = "";
-    formulaOutput.value = "";
-    return;
-  }
-  state.formulaText = formatFormula(state.modelResult, selectFormat.value, 4, state.formulaTarget);
-  formulaOutput.value = state.formulaText;
-}
-
-function generateFormula() {
-  if (!state.splitResult) {
-    setStatus("先に「曲線で分ける」モードで左端と右端を結んでください。");
-    return false;
-  }
-
-  let model;
-  try {
-    const { sigmaVal, kVal, y0Val } = readParamOverrides(state.splitResult);
-    model = buildColoringModel(state.splitResult, {
-      sigma: sigmaVal,
-      k: kVal,
-      y0: y0Val,
-      useWindow: chkWindow.checked,
-    });
-    state.y0Value = String(model.y0);
-    if (chkAutoSigma.checked) {
-      inputSigma.value = String(model.sigma);
-    }
-    state.modelResult = model;
-    refreshFormulaOutput();
-  } catch (err) {
-    setStatus(`生成エラー: ${err.message}`);
-    return false;
-  }
-
-  drawCanvas();
-
-  const uCount = state.splitResult.upperIndices.length;
-  const lCount = state.splitResult.lowerIndices.length;
-  const winTag = model.useWindow ? "窓関数ON" : "窓関数OFF";
-  const sigmaTag = model.adaptiveSigma ? `σ=自動(適応, 中央値${model.sigma})` : `σ=${model.sigma}`;
-  const endTag = state.splitResult.endpointMode === "split" ? "端点は片側" : "+両端2点";
-  setStatus(`生成完了: U(x)=${uCount}点 / L(x)=${lCount}点 (${endTag}), ${sigmaTag}, k=${model.k}, y₀=${model.y0}, ${winTag}`);
-  return true;
-}
-
-function applySeparatorCurve(rawCurve, prevSnapshot = null) {
-  const prev = prevSnapshot ?? captureSnapshot();
-  const oldSplit = state.splitResult;
-  const oldRaw = state.lastRawCurve;
-
-  try {
-    state.splitResult = splitPointsByCurve(state.points, rawCurve, {
-      endpointMode: selectEndpointMode.value,
-    });
-    state.lastRawCurve = rawCurve.map(([x, y]) => [x, y]);
-  } catch (err) {
-    state.splitResult = oldSplit;
-    state.lastRawCurve = oldRaw;
-    setStatus(`分割エラー: ${err.message}`);
-    drawCanvas();
-    return false;
-  }
-  if (!generateFormula()) {
-    state.splitResult = oldSplit;
-    state.lastRawCurve = oldRaw;
-    drawCanvas();
-    return false;
-  }
-  history.push(prev);
-  updateUndoButtonState();
-  return true;
-}
-
-function loadPoints(pts) {
-  history.push(captureSnapshot());
-  state.points = pts.map(([x, y]) => [x, y]);
-  invalidateFit();
-  syncCenterInputs();
-  syncSizeInputs();
-  resetView(false);
-  if (state.points.length >= 3) {
-    setMode("split");
-    if (selectEndpointMode.value === "split") {
-      setStatus(`${state.points.length} 点を読み込みました。上側と下側を分けるようにマウスドラッグで仕切り線を引いてください。`);
-    } else {
-      setStatus(`${state.points.length} 点を読み込みました。左端★と右端★をマウスドラッグで結んでください。`);
-    }
-  } else {
-    setMode("add");
-    setStatus(`${state.points.length} 点を読み込みました。あと ${Math.max(0, 3 - state.points.length)} 点以上追加してください。`);
-  }
-  updateUndoButtonState();
-}
-
-function zoomAt(cx, cy, scale) {
-  const rect = getPlotRect();
-  const newPpu = state.pixelsPerUnit / scale;
-  const newW = rect.w / newPpu;
-  const newH = rect.h / newPpu;
-  if (!Number.isFinite(newPpu) || newW < 1e-6 || newW > 1e8 || newH < 1e-6 || newH > 1e8) {
-    return;
-  }
-  const ratio = state.pixelsPerUnit / newPpu;
-  state.centerX = cx - (cx - state.centerX) * ratio;
-  state.centerY = cy - (cy - state.centerY) * ratio;
-  state.pixelsPerUnit = newPpu;
-  drawCanvas();
-}
-
-function deleteNearestPoint(sx, sy) {
-  if (state.points.length === 0) return;
-  let bestIdx = -1;
-  let bestDist = Infinity;
-  for (let i = 0; i < state.points.length; i++) {
-    const pt = dataToScreen(state.points[i][0], state.points[i][1]);
-    const dist = Math.hypot(pt.x - sx, pt.y - sy);
-    if (dist < bestDist) {
-      bestDist = dist;
-      bestIdx = i;
-    }
-  }
-  if (bestIdx !== -1 && bestDist <= 14) {
-    history.push(captureSnapshot());
-    state.points.splice(bestIdx, 1);
-    invalidateFit();
-    syncCenterInputs();
-    syncSizeInputs();
-    setStatus(`近くの点を削除しました（残り ${state.points.length} 点）。`);
-    drawCanvas();
-    updateUndoButtonState();
-  }
-}
-
-function getCanvasCoords(event) {
-  const bounds = canvas.getBoundingClientRect();
-  return { sx: event.clientX - bounds.left, sy: event.clientY - bounds.top };
-}
-
-function isInsidePlot(sx, sy) {
-  const rect = getPlotRect();
-  return sx >= rect.x && sx <= rect.x + rect.w && sy >= rect.y && sy <= rect.y + rect.h;
-}
-
-// Canvas mouse events
-canvas.addEventListener("contextmenu", (e) => e.preventDefault());
-
-canvas.addEventListener("mousedown", (e) => {
-  const { sx, sy } = getCanvasCoords(e);
-  if (!isInsidePlot(sx, sy)) return;
-  const dataPt = screenToData(sx, sy);
-
-  if (e.button === 2) {
-    state.isPanning = true;
-    state.panMoved = false;
-    state.panStartPx = { x: sx, y: sy };
-    state.panStartCenter = { x: state.centerX, y: state.centerY };
-    state.panStartScreen = { x: sx, y: sy };
-    return;
-  }
-
-  if (e.button !== 0) return;
-
-  if (state.mode === "add") {
-    history.push(captureSnapshot());
-    state.points.push([dataPt.x, dataPt.y]);
-    invalidateFit();
-    syncCenterInputs();
-    syncSizeInputs();
-    setStatus(`点を追加しました（合計 ${state.points.length} 点）。`);
-    drawCanvas();
-    updateUndoButtonState();
-  } else if (state.mode === "move") {
-    if (state.points.length === 0) {
-      setStatus("移動する点がまだありません。");
-      return;
-    }
-    state.isMovingPoints = true;
-    state.moveStartData = dataPt;
-    state.moveDelta = { dx: 0, dy: 0 };
-    canvas.style.cursor = "grabbing";
-  } else if (state.mode === "split") {
-    if (state.points.length < 3) {
-      setStatus("仕切り線を引くには点が3つ以上必要です。");
-      return;
-    }
-    state.isDraggingCurve = true;
-    state.dragPoints = [[dataPt.x, dataPt.y]];
-    drawCanvas();
-  }
+imageFileFallback.addEventListener("change", () => {
+  const file = imageFileFallback.files?.[0];
+  if (!file) return;
+  loadImageFile(file);
 });
 
-window.addEventListener("mousemove", (e) => {
-  const { sx, sy } = getCanvasCoords(e);
-
-  if (state.isPanning) {
-    const dxPx = sx - state.panStartPx.x;
-    const dyPx = sy - state.panStartPx.y;
-    if (!state.panMoved && dxPx * dxPx + dyPx * dyPx >= 16) {
-      state.panMoved = true;
-      canvas.style.cursor = "grabbing";
-    }
-    if (state.panMoved) {
-      state.centerX = state.panStartCenter.x - dxPx / state.pixelsPerUnit;
-      state.centerY = state.panStartCenter.y + dyPx / state.pixelsPerUnit;
-      drawCanvas();
-    }
-    return;
-  }
-
-  if (state.isMovingPoints) {
-    const dataPt = screenToData(sx, sy);
-    let dx = dataPt.x - state.moveStartData.x;
-    let dy = dataPt.y - state.moveStartData.y;
-    if (e.shiftKey) {
-      if (Math.abs(dx) >= Math.abs(dy)) {
-        dy = 0;
-      } else {
-        dx = 0;
-      }
-    }
-    state.moveDelta = { dx, dy };
-    syncCenterInputs(dx, dy);
-    drawCanvas();
-    return;
-  }
-
-  if (state.isDraggingCurve) {
-    const dataPt = screenToData(sx, sy);
-    state.dragPoints.push([dataPt.x, dataPt.y]);
-    drawCanvas();
-  }
-});
-
-window.addEventListener("mouseup", (e) => {
-  if (e.button === 2 && state.isPanning) {
-    const wasMoved = state.panMoved;
-    state.isPanning = false;
-    state.panMoved = false;
-    canvas.style.cursor = getIdleCursor(state.mode);
-    if (!wasMoved && state.mode === "add") {
-      deleteNearestPoint(state.panStartScreen.x, state.panStartScreen.y);
-    }
-    return;
-  }
-
-  if (e.button === 0 && state.isMovingPoints) {
-    const { dx, dy } = state.moveDelta;
-    state.isMovingPoints = false;
-    state.moveDelta = { dx: 0, dy: 0 };
-    canvas.style.cursor = getIdleCursor(state.mode);
-
-    if (Math.hypot(dx, dy) > 1e-9) {
-      const prev = captureSnapshot();
-      state.points = shiftPoints(state.points, dx, dy);
-      if (state.lastRawCurve) {
-        state.lastRawCurve = shiftPoints(state.lastRawCurve, dx, dy);
-      }
-
-      if (state.splitResult && state.lastRawCurve) {
-        try {
-          state.splitResult = splitPointsByCurve(state.points, state.lastRawCurve, {
-            endpointMode: selectEndpointMode.value,
-          });
-          generateFormula();
-        } catch {
-          invalidateFit();
-        }
-      }
-
-      history.push(prev);
-      updateUndoButtonState();
-      syncCenterInputs();
-      drawCanvas();
-
-      if (!state.splitResult) {
-        setStatus(`点全体を (${dx.toFixed(2)}, ${dy.toFixed(2)}) 移動しました。`);
-      }
-    } else {
-      syncCenterInputs();
-      drawCanvas();
-    }
-    return;
-  }
-
-  if (e.button === 0 && state.isDraggingCurve) {
-    const { sx, sy } = getCanvasCoords(e);
-    if (isInsidePlot(sx, sy)) {
-      const dataPt = screenToData(sx, sy);
-      state.dragPoints.push([dataPt.x, dataPt.y]);
-    }
-    const rawCurve = state.dragPoints;
-    state.isDraggingCurve = false;
-    state.dragPoints = [];
-    applySeparatorCurve(rawCurve);
-  }
-});
-
-canvas.addEventListener(
-  "wheel",
-  (e) => {
-    e.preventDefault();
-    const { sx, sy } = getCanvasCoords(e);
-    if (!isInsidePlot(sx, sy)) return;
-    const dataPt = screenToData(sx, sy);
-    const scale = e.deltaY < 0 ? 0.85 : 1 / 0.85;
-    zoomAt(dataPt.x, dataPt.y, scale);
-  },
-  { passive: false },
-);
-
-// Toolbar & side controls
 for (const radio of modeRadios) {
   radio.addEventListener("change", () => {
     if (radio.checked) {
@@ -1027,412 +1732,499 @@ for (const radio of modeRadios) {
   });
 }
 
+inputBrushSize.addEventListener("input", () => {
+  state.brushSize = Number(inputBrushSize.value) || 12;
+  brushSizeVal.textContent = String(state.brushSize);
+  updateBrushCursor();
+});
+
 btnUndo.addEventListener("click", performUndo);
 btnRedo.addEventListener("click", performRedo);
-
-btnResetView.addEventListener("click", () => resetView(true));
-
-plotLegend.addEventListener("mousedown", (e) => e.stopPropagation());
-plotLegend.addEventListener("wheel", (e) => e.stopPropagation(), { passive: true });
+btnResetView.addEventListener("click", () => {
+  resetView(true);
+  setStatus("表示範囲をリセットしました。");
+});
 
 btnClear.addEventListener("click", () => {
-  const hasContent = state.points.length > 0 || state.lastRawCurve !== null || state.modelResult !== null;
-  if (hasContent) {
-    history.push(captureSnapshot());
+  if (state.sourceKind === "none" && !state.modelResult) {
+    return;
   }
-  state.points = [];
-  state.isDraggingCurve = false;
-  state.dragPoints = [];
-  state.isMovingPoints = false;
-  state.moveDelta = { dx: 0, dy: 0 };
-  state.isPanning = false;
-  state.panMoved = false;
-  for (const key of Object.keys(state.visibility)) {
-    state.visibility[key] = true;
+  history.push(captureSnapshot());
+  const { width: pw, height: ph } = computePaintPixelSize(
+    state.defaultCanvasWidth,
+    state.defaultCanvasHeight,
+  );
+  resizePaintBufferEmpty(pw, ph);
+  imageMaskCtx.clearRect(0, 0, imageMaskCanvas.width, imageMaskCanvas.height);
+  state.paintFrameBounds = currentDefaultBounds();
+  state.sourceKind = "none";
+  state.sourceName = "";
+  state.sourceImage = null;
+  state.currentMaskBounds = currentDefaultBounds();
+  state.baseExtracted = null;
+  state.extracted = null;
+  state.placement = null;
+  state.isDirty = false;
+  state.modelResult = null;
+  state.formulaText = "";
+  formulaOutput.value = "";
+  state.visibility.underlay = true;
+  state.visibility.fill = true;
+  if (state.autoK) {
+    inputK.value = "";
+    state.kValue = "";
   }
-  invalidateFit();
-  syncCenterInputs();
-  syncSizeInputs();
-  resetView(false);
-  setMode("add");
-  setStatus("すべてクリアしました。点を打つかインポートしてください。");
-  updateUndoButtonState();
+  if (state.autoOmega) {
+    inputOmega.value = "";
+    state.omegaValue = "";
+  }
+  if (state.autoBeta) {
+    inputBeta.value = "";
+    state.betaValue = "";
+  }
+  syncUIControls();
+  drawCanvas();
+  setStatus("キャンバスと数式をクリアしました。");
 });
 
-chkAutoSigma.addEventListener("change", syncParamEntryStates);
-chkAutoK.addEventListener("change", syncParamEntryStates);
-
-function applyY0FromInput() {
-  const raw = inputY0.value.trim();
-  const val = Number(raw);
-  if (raw === "" || !Number.isFinite(val)) {
-    setStatus("収束値 y₀ には数値を入力してください。");
-    inputY0.value = state.y0Value;
-    return "invalid";
+// Canvas Drag & Drop for Image Files
+let dragDepth = 0;
+canvasWrap.addEventListener("dragenter", (e) => {
+  if (e.dataTransfer?.types?.includes("Files")) {
+    e.preventDefault();
+    dragDepth += 1;
+    dropOverlayEl.classList.remove("hidden");
   }
-  if (
-    state.y0Value !== "" &&
-    Number.isFinite(Number(state.y0Value)) &&
-    Math.abs(val - Number(state.y0Value)) <= 1e-12
-  ) {
-    return "unchanged";
-  }
+});
 
-  const prev = captureSnapshot();
-  state.y0Value = String(val);
-  if (state.splitResult) {
-    if (generateFormula()) {
-      history.push(prev);
-      updateUndoButtonState();
-      return "applied";
+canvasWrap.addEventListener("dragover", (e) => {
+  if (e.dataTransfer?.types?.includes("Files")) {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  }
+});
+
+canvasWrap.addEventListener("dragleave", () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) {
+    dropOverlayEl.classList.add("hidden");
+  }
+});
+
+canvasWrap.addEventListener("drop", (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  dropOverlayEl.classList.add("hidden");
+  const file = e.dataTransfer?.files?.[0];
+  if (!file) return;
+  if (!file.type.startsWith("image/") && !/\.(png|jpe?g|webp|bmp|gif)$/i.test(file.name)) {
+    setStatus("画像ファイル（PNG / JPG / WebP / BMP / GIF）をドロップしてください。");
+    return;
+  }
+  loadImageFile(file);
+});
+
+window.addEventListener("paste", (e) => {
+  const items = e.clipboardData?.items;
+  if (!items) return;
+  for (const item of items) {
+    if (item.type && item.type.startsWith("image/")) {
+      const file = item.getAsFile();
+      if (file) {
+        e.preventDefault();
+        loadImageFile(file, "貼り付け画像.png");
+      }
+      return;
     }
-    state.y0Value = prev.y0Value;
-    inputY0.value = prev.y0Value;
-    return "invalid";
   }
-  history.push(prev);
-  updateUndoButtonState();
-  setStatus(`収束値 y₀ を ${val} に設定しました。`);
-  return "applied";
+});
+
+// Canvas Pointer Interaction (Brush / Erase / Pan / Touch Pinch)
+const touchPointers = new Map();
+let pinchState = null;
+
+function cancelInProgressStroke() {
+  state.isPainting = false;
+  state.lastPaintPt = null;
+  const snap = state.preStrokeSnapshot;
+  state.preStrokeSnapshot = null;
+  if (!snap) return;
+  state.sourceKind = snap.sourceKind;
+  state.sourceName = snap.sourceName;
+  state.sourceImage = snap.sourceImage;
+  state.paintFrameBounds = snap.paintFrameBounds ? { ...snap.paintFrameBounds } : currentDefaultBounds();
+  state.currentMaskBounds = snap.currentMaskBounds ? { ...snap.currentMaskBounds } : currentDefaultBounds();
+  state.placement = snap.placement ? { ...snap.placement } : null;
+  if (snap.sourceKind === "brush" && snap.paintMask) {
+    const pw = Math.max(1, Math.floor(Number(snap.paintWidth) || state.paintWidth));
+    const ph = Math.max(1, Math.floor(Number(snap.paintHeight) || state.paintHeight));
+    state.paintMask = new Uint8Array(snap.paintMask);
+    syncPaintCanvasFromMask(state.paintMask, pw, ph);
+  } else {
+    resizePaintBufferEmpty(state.paintWidth, state.paintHeight);
+  }
+  syncLegendFromState();
+  syncUIControls();
+  drawOverlayCanvas();
 }
 
-inputY0.addEventListener("change", applyY0FromInput);
+plotCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
-btnY0ExtremeAvg.addEventListener("click", () => {
-  if (state.points.length < 2) {
-    setStatus("★の平均を計算するには点が2つ以上必要です。");
-    return;
-  }
-  let leftIdx;
-  let rightIdx;
-  try {
-    ({ leftIdx, rightIdx } = findExtremeIndices(state.points));
-  } catch (err) {
-    setStatus(err.message);
-    return;
-  }
+plotCanvas.addEventListener("pointerdown", (e) => {
+  const cRect = plotCanvas.getBoundingClientRect();
+  const sx = e.clientX - cRect.left;
+  const sy = e.clientY - cRect.top;
+  const isTouch = e.pointerType === "touch";
+  state.pointerHover = isTouch ? null : { x: sx, y: sy };
 
-  const prev = captureSnapshot();
-  const avgY = Number((0.5 * (state.points[leftIdx][1] + state.points[rightIdx][1])).toFixed(4));
-  inputY0.value = String(avgY);
-  state.y0Value = inputY0.value;
-
-  if (state.splitResult) {
-    if (generateFormula()) {
-      history.push(prev);
-      updateUndoButtonState();
-    } else {
-      state.y0Value = prev.y0Value;
-      inputY0.value = prev.y0Value;
-    }
-    return;
-  }
-
-  history.push(prev);
-  updateUndoButtonState();
-  setStatus(`収束値 y₀ を★の平均 (${avgY}) に設定しました。`);
-});
-chkWindow.addEventListener("change", () => {
-  const prev = captureSnapshot();
-  state.useWindow = chkWindow.checked;
-  if (state.splitResult) {
-    if (generateFormula()) {
-      history.push(prev);
-      updateUndoButtonState();
-    } else {
-      state.useWindow = prev.useWindow;
-      chkWindow.checked = prev.useWindow;
-    }
-  } else {
-    history.push(prev);
-    updateUndoButtonState();
-  }
-});
-
-selectEndpointMode.addEventListener("change", () => {
-  const prev = captureSnapshot();
-  state.endpointMode = selectEndpointMode.value;
-  if (state.lastRawCurve && state.points.length >= 3) {
-    if (!applySeparatorCurve(state.lastRawCurve, prev)) {
-      state.endpointMode = prev.endpointMode;
-      selectEndpointMode.value = prev.endpointMode;
-    }
-    return;
-  }
-  history.push(prev);
-  updateUndoButtonState();
-  if (selectEndpointMode.value === "split") {
-    setStatus("★の点も仕切り線の上下で U / L の一方に振り分けます。★の上または下を通るようにドラッグしてください。");
-  } else {
-    setStatus("★の点は U / L の両方に含めて左右の端を閉じます。");
-  }
-});
-
-function applyCenterFromInputs() {
-  if (state.points.length === 0) {
-    syncCenterInputs();
-    return "unchanged";
-  }
-  const rawX = inputCenterX.value.trim();
-  const rawY = inputCenterY.value.trim();
-  const tx = Number(rawX);
-  const ty = Number(rawY);
-  if (rawX === "" || rawY === "" || !Number.isFinite(tx) || !Number.isFinite(ty)) {
-    setStatus("絵の位置（★の中点） (x, y) には数値を入力してください。");
-    syncCenterInputs();
-    return "invalid";
-  }
-
-  const prev = captureSnapshot();
-  const { points: moved, dx, dy } = movePointsCenterTo(state.points, tx, ty);
-  if (Math.hypot(dx, dy) <= 1e-9) {
-    syncCenterInputs();
-    return "unchanged";
-  }
-
-  state.points = moved;
-  if (state.lastRawCurve) {
-    state.lastRawCurve = shiftPoints(state.lastRawCurve, dx, dy);
-  }
-
-  const bounds = getViewBounds();
-  const outOfView = state.points.some(
-    ([px, py]) => px < bounds.xMin || px > bounds.xMax || py < bounds.yMin || py > bounds.yMax,
-  );
-  if (outOfView) {
-    resetView(false);
-  }
-
-  if (state.splitResult && state.lastRawCurve) {
+  if (isTouch) {
+    touchPointers.set(e.pointerId, { x: sx, y: sy });
     try {
-      state.splitResult = splitPointsByCurve(state.points, state.lastRawCurve, {
-        endpointMode: selectEndpointMode.value,
-      });
-      generateFormula();
+      plotCanvas.setPointerCapture(e.pointerId);
     } catch {
-      invalidateFit();
+      // Ignore capture errors on unsupported browsers
+    }
+    if (touchPointers.size === 2) {
+      if (state.isPainting) {
+        cancelInProgressStroke();
+      }
+      state.isPanning = false;
+      state.activePointerId = null;
+      const pts = Array.from(touchPointers.values());
+      const midX = 0.5 * (pts[0].x + pts[1].x);
+      const midY = 0.5 * (pts[0].y + pts[1].y);
+      pinchState = {
+        dist: Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y),
+        pixelsPerUnit: state.pixelsPerUnit,
+        midData: screenToData(midX, midY),
+      };
+      syncUIControls();
+      return;
+    }
+    if (touchPointers.size > 2) {
+      return;
     }
   }
 
-  history.push(prev);
-  updateUndoButtonState();
-  syncCenterInputs();
-  syncSizeInputs();
-  drawCanvas();
-  if (!state.splitResult) {
-    setStatus(`絵の位置（★の中点）を (${tx}, ${ty}) に移動しました。`);
-  }
-  return "applied";
-}
-
-inputCenterX.addEventListener("change", applyCenterFromInputs);
-inputCenterY.addEventListener("change", applyCenterFromInputs);
-
-function applySizeFromInput(axis) {
-  if (state.points.length < 2) {
-    syncSizeInputs();
-    return "unchanged";
-  }
-  const raw = (axis === "w" ? inputSizeW : inputSizeH).value.trim();
-  const val = Number(raw);
-  if (raw === "" || !Number.isFinite(val) || val <= 0) {
-    setStatus("絵のサイズ（幅・高さ）には 0 より大きい数値を入力してください。");
-    syncSizeInputs();
-    return "invalid";
+  if (e.button === 2 || e.button === 1 || (e.button === 0 && state.mode === "view")) {
+    state.isPanning = true;
+    state.activePointerId = e.pointerId;
+    state.panStartPx = { x: sx, y: sy };
+    state.panStartCenter = { x: state.centerX, y: state.centerY };
+    plotCanvas.setPointerCapture(e.pointerId);
+    syncUIControls();
+    return;
   }
 
-  const keepAspect = chkLockAspect.checked;
-  let resized;
-  let scaleX;
-  let scaleY;
-  let origin;
-  try {
-    ({ points: resized, scaleX, scaleY, origin } = resizePointsTo(
-      state.points,
-      axis === "w" ? { width: val, keepAspect } : { height: val, keepAspect },
-    ));
-  } catch (err) {
-    setStatus(err.message);
-    syncSizeInputs();
-    return "invalid";
+  if (e.button === 0 && (state.mode === "draw" || state.mode === "erase")) {
+    state.preStrokeSnapshot = captureSnapshot();
+    if (!state.visibility.underlay) {
+      state.visibility.underlay = true;
+    }
+    if (state.sourceKind === "none") {
+      state.sourceKind = "brush";
+      state.sourceName = "手描きキャンバス";
+      state.paintFrameBounds = state.paintFrameBounds || currentDefaultBounds();
+      state.currentMaskBounds = { ...state.paintFrameBounds };
+      state.placement = null;
+      const fbW = Math.max(state.paintFrameBounds.xMax - state.paintFrameBounds.xMin, 1e-6);
+      const fbH = Math.max(state.paintFrameBounds.yMax - state.paintFrameBounds.yMin, 1e-6);
+      const { width: pw, height: ph } = computePaintPixelSize(fbW, fbH);
+      resizePaintBufferEmpty(pw, ph);
+    } else if (state.sourceKind === "image") {
+      bakeCurrentImageToBrush();
+    }
+    syncLegendFromState();
+
+    const dataPt = screenToData(sx, sy);
+    const paintPt = dataToPaintPx(dataPt.x, dataPt.y);
+    state.isPainting = true;
+    state.lastPaintPt = paintPt;
+    state.activePointerId = e.pointerId;
+    plotCanvas.setPointerCapture(e.pointerId);
+    paintStrokeSegment(paintPt, paintPt, state.mode === "erase");
+    drawOverlayCanvas();
+    updateBrushCursor();
+  }
+});
+
+plotCanvas.addEventListener("pointermove", (e) => {
+  const cRect = plotCanvas.getBoundingClientRect();
+  const sx = e.clientX - cRect.left;
+  const sy = e.clientY - cRect.top;
+  const isTouch = e.pointerType === "touch";
+  state.pointerHover = isTouch ? null : { x: sx, y: sy };
+
+  if (isTouch && touchPointers.has(e.pointerId)) {
+    touchPointers.set(e.pointerId, { x: sx, y: sy });
+    if (touchPointers.size === 2 && pinchState) {
+      const pts = Array.from(touchPointers.values());
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      const midX = 0.5 * (pts[0].x + pts[1].x);
+      const midY = 0.5 * (pts[0].y + pts[1].y);
+      const nextPpu = Math.min(
+        Math.max(pinchState.pixelsPerUnit * (dist / Math.max(pinchState.dist, 1)), 0.2),
+        8000,
+      );
+      state.pixelsPerUnit = nextPpu;
+      const plotRect = getPlotRect();
+      state.centerX = pinchState.midData.x - (midX - (plotRect.x + plotRect.w * 0.5)) / state.pixelsPerUnit;
+      state.centerY = pinchState.midData.y + (midY - (plotRect.y + plotRect.h * 0.5)) / state.pixelsPerUnit;
+      drawCanvas();
+      updateBrushCursor();
+      return;
+    }
+    if (pinchState) {
+      return;
+    }
   }
 
-  if (Math.abs(scaleX - 1) <= 1e-9 && Math.abs(scaleY - 1) <= 1e-9) {
-    syncSizeInputs();
-    return "unchanged";
+  if (state.isPanning) {
+    const dxPx = sx - state.panStartPx.x;
+    const dyPx = sy - state.panStartPx.y;
+    state.centerX = state.panStartCenter.x - dxPx / state.pixelsPerUnit;
+    state.centerY = state.panStartCenter.y + dyPx / state.pixelsPerUnit;
+    drawCanvas();
+    updateBrushCursor();
+    return;
   }
 
-  const prev = captureSnapshot();
-  state.points = resized;
-  if (state.lastRawCurve && origin) {
-    state.lastRawCurve = scalePoints(state.lastRawCurve, scaleX, scaleY, origin.x, origin.y);
+  if (state.isPainting && state.lastPaintPt) {
+    const dataPt = screenToData(sx, sy);
+    const paintPt = dataToPaintPx(dataPt.x, dataPt.y);
+    paintStrokeSegment(state.lastPaintPt, paintPt, state.mode === "erase");
+    state.lastPaintPt = paintPt;
+    drawOverlayCanvas();
   }
 
-  const bounds = getViewBounds();
-  const outOfView = state.points.some(
-    ([px, py]) => px < bounds.xMin || px > bounds.xMax || py < bounds.yMin || py > bounds.yMax,
-  );
-  if (outOfView) {
-    resetView(false);
-  }
+  updateBrushCursor();
+});
 
-  if (state.splitResult && state.lastRawCurve) {
+const handlePointerFinish = (e) => {
+  if (touchPointers.has(e.pointerId)) {
+    touchPointers.delete(e.pointerId);
+  }
+  if (plotCanvas.hasPointerCapture && plotCanvas.hasPointerCapture(e.pointerId)) {
     try {
-      state.splitResult = splitPointsByCurve(state.points, state.lastRawCurve, {
-        endpointMode: selectEndpointMode.value,
-      });
-      generateFormula();
+      plotCanvas.releasePointerCapture(e.pointerId);
     } catch {
-      invalidateFit();
+      // Ignore release errors
     }
   }
+  if (state.activePointerId !== null && plotCanvas.hasPointerCapture(state.activePointerId)) {
+    try {
+      plotCanvas.releasePointerCapture(state.activePointerId);
+    } catch {
+      // Ignore release errors
+    }
+  }
+  if (touchPointers.size < 2) {
+    pinchState = null;
+  }
+  state.activePointerId = null;
 
-  history.push(prev);
-  updateUndoButtonState();
-  syncCenterInputs();
-  syncSizeInputs();
-  drawCanvas();
-  if (!state.splitResult) {
-    const newSize = getPointsSize(state.points);
-    setStatus(
-      `絵のサイズを 幅 ${formatCompactNumber(newSize.width)} × 高さ ${formatCompactNumber(newSize.height)} に変更しました。`,
+  if (state.isPanning) {
+    state.isPanning = false;
+    syncUIControls();
+    return;
+  }
+  if (state.isPainting) {
+    finishBrushStroke();
+  }
+};
+
+plotCanvas.addEventListener("pointerup", handlePointerFinish);
+plotCanvas.addEventListener("pointercancel", handlePointerFinish);
+
+plotCanvas.addEventListener("pointerleave", () => {
+  state.pointerHover = null;
+  updateBrushCursor();
+});
+
+plotCanvas.addEventListener(
+  "wheel",
+  (e) => {
+    e.preventDefault();
+    const cRect = plotCanvas.getBoundingClientRect();
+    const sx = e.clientX - cRect.left;
+    const sy = e.clientY - cRect.top;
+    const before = screenToData(sx, sy);
+
+    const zoomFactor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+    const nextPpu = Math.min(Math.max(state.pixelsPerUnit * zoomFactor, 0.2), 8000);
+    state.pixelsPerUnit = nextPpu;
+
+    const plotRect = getPlotRect();
+    state.centerX = before.x - (sx - (plotRect.x + plotRect.w * 0.5)) / state.pixelsPerUnit;
+    state.centerY = before.y + (sy - (plotRect.y + plotRect.h * 0.5)) / state.pixelsPerUnit;
+    drawCanvas();
+    updateBrushCursor();
+  },
+  { passive: false },
+);
+
+// Side panel controls
+let thresholdDragSnapshot = null;
+
+imgThreshold.addEventListener("pointerdown", () => {
+  if (!thresholdDragSnapshot) {
+    thresholdDragSnapshot = captureSnapshot();
+  }
+});
+
+imgThreshold.addEventListener("input", () => {
+  state.threshold = Number(imgThreshold.value) || 128;
+  imgThresholdVal.textContent = String(state.threshold);
+  if (state.sourceKind === "image" && state.sourceImage) {
+    state.currentMaskBounds = computeImageMaskBounds(
+      state.sourceImage.width,
+      state.sourceImage.height,
+      state.sourceImage.luminance,
     );
+    state.paintFrameBounds = { ...state.currentMaskBounds };
+    state.isDirty = true;
+    syncImageMaskCanvas();
+    syncCanvasSizeInputs();
+    updateSourceCard();
+    drawOverlayCanvas();
   }
-  return "applied";
-}
+});
 
-inputSizeW.addEventListener("change", () => applySizeFromInput("w"));
-inputSizeH.addEventListener("change", () => applySizeFromInput("h"));
-
-for (const tab of formulaTabs) {
-  tab.addEventListener("click", () => {
-    const nextTarget = tab.dataset.target;
-    if (!nextTarget || nextTarget === state.formulaTarget) return;
-    state.formulaTarget = nextTarget;
-    for (const t of formulaTabs) {
-      t.classList.toggle("active", t.dataset.target === nextTarget);
-    }
+imgThreshold.addEventListener("change", () => {
+  state.threshold = Number(imgThreshold.value) || 128;
+  const prev = thresholdDragSnapshot || captureSnapshot();
+  thresholdDragSnapshot = null;
+  if (state.sourceKind === "image") {
     if (state.modelResult) {
-      refreshFormulaOutput();
-      setStatus(`表示中の数式を ${TARGET_LABELS[nextTarget]} に切り替えました。`);
+      if (convertAndGenerate({ pushHistory: false, autoResetView: false })) {
+        history.push(prev);
+        syncUIControls();
+      }
+    } else {
+      history.push(prev);
+      syncUIControls();
+    }
+  }
+});
+
+imgInvert.addEventListener("change", () => {
+  const prev = captureSnapshot();
+  state.invert = Boolean(imgInvert.checked);
+  if (state.sourceKind === "image" && state.sourceImage) {
+    if (state.modelResult) {
+      if (convertAndGenerate({ pushHistory: false, autoResetView: false })) {
+        history.push(prev);
+        syncUIControls();
+      } else {
+        state.invert = prev.invert;
+        imgInvert.checked = prev.invert;
+      }
+    } else {
+      state.currentMaskBounds = computeImageMaskBounds(
+        state.sourceImage.width,
+        state.sourceImage.height,
+        state.sourceImage.luminance,
+      );
+      state.paintFrameBounds = { ...state.currentMaskBounds };
+      state.isDirty = true;
+      syncImageMaskCanvas();
+      history.push(prev);
+      syncUIControls();
+      drawCanvas();
+    }
+  }
+});
+
+imgDetail.addEventListener("change", () => {
+  const prev = captureSnapshot();
+  state.detail = imgDetail.value;
+  syncUIControls();
+  if (state.modelResult && state.sourceKind !== "none" && (!state.isDirty || state.sourceKind === "image")) {
+    if (convertAndGenerate({ pushHistory: false, autoResetView: false })) {
+      history.push(prev);
+      syncUIControls();
+    }
+  }
+});
+
+imgCustomCells.addEventListener("change", () => {
+  const prev = captureSnapshot();
+  state.customCells = Math.max(1, Math.min(5000, Math.floor(Number(imgCustomCells.value) || 500)));
+  imgCustomCells.value = String(state.customCells);
+  if (state.modelResult && state.sourceKind !== "none" && state.detail === "custom" && (!state.isDirty || state.sourceKind === "image")) {
+    if (convertAndGenerate({ pushHistory: false, autoResetView: false })) {
+      history.push(prev);
+      syncUIControls();
+    }
+  }
+});
+
+function bindAutoParam(chk, input, autoKey, valKey) {
+  chk.addEventListener("change", () => {
+    const prev = captureSnapshot();
+    state[autoKey] = chk.checked;
+    syncUIControls();
+    if (state.modelResult && state.sourceKind !== "none" && (!state.isDirty || state.sourceKind === "image")) {
+      if (convertAndGenerate({ pushHistory: false, autoResetView: false })) {
+        history.push(prev);
+        syncUIControls();
+      }
+    }
+  });
+  input.addEventListener("change", () => {
+    state[valKey] = input.value;
+    if (!chk.checked && state.modelResult && state.sourceKind !== "none") {
+      convertAndGenerate({ pushHistory: true, autoResetView: false });
     }
   });
 }
 
-selectFormat.addEventListener("change", () => {
-  if (!state.modelResult) return;
-  refreshFormulaOutput();
-  setStatus(`出力形式を「${selectFormat.options[selectFormat.selectedIndex].text}」に切り替えました。`);
+bindAutoParam(chkAutoK, inputK, "autoK", "kValue");
+bindAutoParam(chkAutoOmega, inputOmega, "autoOmega", "omegaValue");
+bindAutoParam(chkAutoBeta, inputBeta, "autoBeta", "betaValue");
+
+inputY0.addEventListener("change", () => {
+  const prev = captureSnapshot();
+  state.y0Value = inputY0.value;
+  if (state.sourceKind !== "none" && state.modelResult) {
+    if (convertAndGenerate({ pushHistory: false, autoResetView: false })) {
+      history.push(prev);
+      syncUIControls();
+    } else {
+      state.y0Value = prev.y0Value;
+      inputY0.value = prev.y0Value;
+    }
+  }
 });
 
-function triggerGenerateFormula() {
-  if (!state.splitResult) {
-    setStatus("先に「曲線で分ける」モードで左端と右端を結んでください。");
-    return false;
-  }
-  const prev = captureSnapshot();
-  if (generateFormula()) {
-    history.push(prev);
-    updateUndoButtonState();
-    return true;
-  }
-  return false;
-}
+inputPosX.addEventListener("change", applyPositionFromInputs);
+inputPosY.addEventListener("change", applyPositionFromInputs);
+inputSizeW.addEventListener("change", () => applySizeFromInput("w"));
+inputSizeH.addEventListener("change", () => applySizeFromInput("h"));
+inputCanvasW.addEventListener("change", applyCanvasSizeFromInputs);
+inputCanvasH.addEventListener("change", applyCanvasSizeFromInputs);
 
-btnGenerate.addEventListener("click", triggerGenerateFormula);
+selectFormat.addEventListener("change", updateDisplayedFormula);
+
+btnGenerate.addEventListener("click", () => {
+  convertAndGenerate({ pushHistory: true, autoResetView: false });
+});
 
 btnCopy.addEventListener("click", async () => {
   if (!state.formulaText) {
-    setStatus("コピーする数式がまだありません。");
+    setStatus("先に数式を生成してください。");
     return;
   }
   try {
     await writeClipboard(state.formulaText);
-    setStatus(`${TARGET_LABELS[state.formulaTarget]} の数式をクリップボードにコピーしました。`);
+    const fmtLabel = selectFormat.options[selectFormat.selectedIndex]?.text || "";
+    setStatus(`数式 f(x) (${fmtLabel}) をクリップボードにコピーしました。`);
   } catch (err) {
-    setStatus(`コピー失敗: ${err.message}`);
+    setStatus(`クリップボードコピーに失敗しました: ${err.message}`);
   }
 });
 
-// Import Modal
-function showImportError(message) {
-  if (!message) {
-    importError.textContent = "";
-    importError.classList.add("hidden");
-  } else {
-    importError.textContent = message;
-    importError.classList.remove("hidden");
-  }
-}
-
-function openImportModal() {
-  showImportError("");
-  importModal.classList.remove("hidden");
-  importTextarea.focus();
-}
-
-function closeImportModal() {
-  importModal.classList.add("hidden");
-}
-
-function submitImportText() {
-  try {
-    const pts = parsePointsText(importTextarea.value);
-    closeImportModal();
-    loadPoints(pts);
-  } catch (err) {
-    showImportError(err.message);
-  }
-}
-
-btnImport.addEventListener("click", openImportModal);
-btnModalClose.addEventListener("click", closeImportModal);
-btnImportCancel.addEventListener("click", closeImportModal);
-btnImportSubmit.addEventListener("click", submitImportText);
-
-importModal.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") {
-    closeImportModal();
-  } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-    e.preventDefault();
-    submitImportText();
-  }
-});
-
-btnOpenFile.addEventListener("click", async () => {
-  showImportError("");
-  if (window.electronAPI && typeof window.electronAPI.openPointsFile === "function") {
-    try {
-      const res = await window.electronAPI.openPointsFile();
-      if (res.canceled) return;
-      const pts = parsePointsText(res.content);
-      importTextarea.value = pts.map(([x, y]) => `${x}, ${y}`).join("\n");
-      closeImportModal();
-      loadPoints(pts);
-    } catch (err) {
-      showImportError(err.message);
-    }
-    return;
-  }
-  fileInputFallback.value = "";
-  fileInputFallback.click();
-});
-
-fileInputFallback.addEventListener("change", async () => {
-  const file = fileInputFallback.files?.[0];
-  if (!file) return;
-  try {
-    const content = await file.text();
-    const pts = parsePointsText(content);
-    importTextarea.value = pts.map(([x, y]) => `${x}, ${y}`).join("\n");
-    closeImportModal();
-    loadPoints(pts);
-  } catch (err) {
-    showImportError(err.message);
-  }
-});
-
-// Resize observer for HiDPI canvas
+// Resize observer for HiDPI canvases
 const observer = new ResizeObserver((entries) => {
   for (const entry of entries) {
     state.canvasWidth = Math.max(entry.contentRect.width, 100);
@@ -1446,57 +2238,77 @@ const observer = new ResizeObserver((entries) => {
 });
 observer.observe(canvasWrap);
 
+// Keyboard shortcuts
 window.addEventListener("keydown", (e) => {
-  if (!importModal.classList.contains("hidden")) {
-    return;
-  }
   const active = document.activeElement;
   if (e.key === "Enter" && !e.isComposing && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
     const tag = active ? active.tagName : "";
-    const isNativeActionControl =
-      tag === "BUTTON" ||
-      tag === "SELECT" ||
-      tag === "A" ||
-      (tag === "TEXTAREA" && active && !active.readOnly);
-    if (isNativeActionControl) {
+    if (tag === "BUTTON" || tag === "SELECT" || tag === "A" || tag === "SUMMARY") {
       return;
     }
     e.preventDefault();
-    if (active === inputY0) {
-      if (applyY0FromInput() === "unchanged") {
-        triggerGenerateFormula();
-      }
-      return;
-    }
-    if (active === inputCenterX || active === inputCenterY) {
-      if (applyCenterFromInputs() === "unchanged") {
-        triggerGenerateFormula();
+    if (active === inputPosX || active === inputPosY) {
+      if (applyPositionFromInputs() === "unchanged") {
+        convertAndGenerate({ pushHistory: true, autoResetView: false });
       }
       return;
     }
     if (active === inputSizeW) {
       if (applySizeFromInput("w") === "unchanged") {
-        triggerGenerateFormula();
+        convertAndGenerate({ pushHistory: true, autoResetView: false });
       }
       return;
     }
     if (active === inputSizeH) {
       if (applySizeFromInput("h") === "unchanged") {
-        triggerGenerateFormula();
+        convertAndGenerate({ pushHistory: true, autoResetView: false });
       }
       return;
     }
-    triggerGenerateFormula();
+    if (active === inputCanvasW || active === inputCanvasH) {
+      const res = applyCanvasSizeFromInputs();
+      if (res === "unchanged" && state.sourceKind !== "none") {
+        convertAndGenerate({ pushHistory: true, autoResetView: false });
+      }
+      return;
+    }
+    if (active === inputK) state.kValue = inputK.value;
+    if (active === inputOmega) state.omegaValue = inputOmega.value;
+    if (active === inputBeta) state.betaValue = inputBeta.value;
+    if (active === inputY0) state.y0Value = inputY0.value;
+    convertAndGenerate({ pushHistory: true, autoResetView: false });
     return;
   }
+
   if (
     active &&
     (active.tagName === "INPUT" || active.tagName === "TEXTAREA") &&
+    active.type !== "range" &&
+    active.type !== "radio" &&
+    active.type !== "checkbox" &&
     !active.readOnly &&
     !active.disabled
   ) {
     return;
   }
+
+  if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (e.key === "[") {
+      state.brushSize = Math.max(2, state.brushSize - 2);
+      inputBrushSize.value = String(state.brushSize);
+      brushSizeVal.textContent = String(state.brushSize);
+      updateBrushCursor();
+      return;
+    }
+    if (e.key === "]") {
+      state.brushSize = Math.min(36, state.brushSize + 2);
+      inputBrushSize.value = String(state.brushSize);
+      brushSizeVal.textContent = String(state.brushSize);
+      updateBrushCursor();
+      return;
+    }
+  }
+
   if ((e.ctrlKey || e.metaKey) && !e.altKey) {
     const key = e.key.toLowerCase();
     if (key === "z" && !e.shiftKey) {
@@ -1509,8 +2321,5 @@ window.addEventListener("keydown", (e) => {
   }
 });
 
-syncParamEntryStates();
-syncCenterInputs();
-syncSizeInputs();
-updateUndoButtonState();
+syncUIControls();
 drawCanvas();

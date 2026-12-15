@@ -6,6 +6,8 @@
   "main": "electron/main.js",
   "scripts": {
     "start": "electron .",
+    "web": "node scripts/serve-web.mjs",
+    "build:web": "node scripts/build-web.mjs",
     "test": "node --test tests/core.test.mjs",
     "dist": "electron-builder",
     "dist:win": "electron-builder --win",

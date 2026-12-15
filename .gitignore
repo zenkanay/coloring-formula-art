@@ -1,8 +1,9 @@
 # Dependencies
 node_modules/
 
-# Build outputs (Electron distributables)
+# Build outputs (Electron & Web distributables)
 dist/
+dist-web/
 
 # Python cache
 __pycache__/
