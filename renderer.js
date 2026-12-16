@@ -2,6 +2,7 @@ import {
   buildImageMeshColoringModel,
   createHistory,
   extractMeshCellsFromMask,
+  formatMarkdownFormula,
   formatMeshFormula,
   formatMeshFormulaParts,
   transformExtractedCells,
@@ -87,6 +88,7 @@ const selectFormat = document.getElementById("select-format");
 const chkHelperFormulas = document.getElementById("chk-helper-formulas");
 const btnGenerate = document.getElementById("btn-generate");
 const btnCopy = document.getElementById("btn-copy");
+const btnDownloadMd = document.getElementById("btn-download-md");
 
 const formulaLabel = document.getElementById("formula-label");
 const formulaMeta = document.getElementById("formula-meta");
@@ -1059,20 +1061,38 @@ function renderFormulaParts(parts) {
 
 function updateDisplayedFormula() {
   const useHelpers = Boolean(chkHelperFormulas?.checked);
+  const fmt = selectFormat.value;
+  const isMarkdown = fmt === "markdown";
+  const showPartsList = useHelpers && !isMarkdown;
+
+  if (btnDownloadMd) {
+    btnDownloadMd.classList.toggle("hidden", !isMarkdown);
+    btnDownloadMd.disabled = !state.modelResult;
+  }
   if (formulaLabel) {
-    formulaLabel.textContent = useHelpers
-      ? "生成された数式 (補助式あり・軽量):"
-      : "生成された数式 (y = f(x)):";
+    if (isMarkdown) {
+      formulaLabel.textContent = useHelpers
+        ? "生成された Markdown (補助式・改行あり):"
+        : "生成された Markdown (1本数式・改行あり):";
+    } else {
+      formulaLabel.textContent = useHelpers
+        ? "生成された数式 (補助式あり・軽量):"
+        : "生成された数式 (y = f(x)):";
+    }
   }
   if (btnCopy) {
-    btnCopy.textContent = useHelpers ? "すべてコピー" : "数式をコピー";
+    btnCopy.textContent = isMarkdown ? "Markdownをコピー" : useHelpers ? "すべてコピー" : "数式をコピー";
   }
 
+  if (formulaOutput) {
+    formulaOutput.classList.toggle("is-markdown", isMarkdown);
+  }
   if (!state.modelResult) {
     state.formulaText = "";
     formulaOutput.value = "";
+    formulaOutput.scrollTop = 0;
     if (formulaMeta) formulaMeta.textContent = "";
-    if (useHelpers) {
+    if (showPartsList) {
       formulaOutput.classList.add("hidden");
       formulaPartsList?.classList.remove("hidden");
       renderFormulaParts([]);
@@ -1083,11 +1103,25 @@ function updateDisplayedFormula() {
     return;
   }
 
-  const fmt = selectFormat.value;
-  if (useHelpers) {
+  if (isMarkdown) {
+    const rawTitle = state.sourceName ? state.sourceName.replace(/\.[^.]+$/, "") : null;
+    state.formulaText = formatMarkdownFormula(state.modelResult, 4, "f", {
+      useHelpers,
+      title: rawTitle,
+    });
+    formulaOutput.value = state.formulaText;
+    formulaOutput.scrollTop = 0;
+    formulaOutput.classList.remove("hidden");
+    formulaPartsList?.classList.add("hidden");
+    if (formulaMeta) {
+      const lineCount = state.formulaText.split("\n").length;
+      formulaMeta.textContent = `${lineCount.toLocaleString()}行 / ${state.formulaText.length.toLocaleString()}文字`;
+    }
+  } else if (showPartsList) {
     const parts = formatMeshFormulaParts(state.modelResult, fmt, 4, "f");
     state.formulaText = parts.map((p) => p.formula).join("\n");
     formulaOutput.value = state.formulaText;
+    formulaOutput.scrollTop = 0;
     formulaOutput.classList.add("hidden");
     formulaPartsList?.classList.remove("hidden");
     renderFormulaParts(parts);
@@ -1097,6 +1131,7 @@ function updateDisplayedFormula() {
   } else {
     state.formulaText = formatMeshFormula(state.modelResult, fmt, 4, "f", { useHelpers: false });
     formulaOutput.value = state.formulaText;
+    formulaOutput.scrollTop = 0;
     formulaOutput.classList.remove("hidden");
     formulaPartsList?.classList.add("hidden");
     if (formulaMeta) {
@@ -2442,6 +2477,28 @@ btnCopy.addEventListener("click", async () => {
     setStatus(`クリップボードコピーに失敗しました: ${err.message}`);
   }
 });
+
+if (btnDownloadMd) {
+  btnDownloadMd.addEventListener("click", () => {
+    if (!state.modelResult || !state.formulaText) {
+      setStatus("先に数式を生成してください。");
+      return;
+    }
+    const rawBase = state.sourceName ? state.sourceName.replace(/\.[^.]+$/, "") : "";
+    const safeBase = rawBase.replace(/[\\/:*?"<>|]+/g, "_").trim() || "coloring-formula";
+    const fileName = `${safeBase}.md`;
+    const blob = new Blob([state.formulaText], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    setStatus(`${fileName} を保存しました（${state.formulaText.length.toLocaleString()}文字）。`);
+  });
+}
 
 // Resize observer for HiDPI canvases
 const observer = new ResizeObserver((entries) => {

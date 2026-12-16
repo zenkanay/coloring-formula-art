@@ -243,6 +243,7 @@
           <label for="select-format">出力形式</label>
           <select id="select-format">
             <option value="desmos">LaTeX</option>
+            <option value="markdown">Markdown (.md)</option>
             <option value="text">標準数式 (テキスト)</option>
             <option value="python">Python (NumPy)</option>
           </select>
@@ -255,6 +256,7 @@
         <div class="side-buttons">
           <button id="btn-generate" type="button" class="primary" title="関数を生成 (Enter)">関数を生成</button>
           <button id="btn-copy" type="button">数式をコピー</button>
+          <button id="btn-download-md" type="button" class="hidden" title="改行済みLaTeX数式をMarkdownファイル(.md)として保存">.md を保存</button>
         </div>
 
         <details class="settings-section">

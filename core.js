@@ -766,7 +766,7 @@ function fmtPositiveDenom(val, baseDecimals) {
   return val.toFixed(12).replace(/\.?0+$/, "") || "0.000000000001";
 }
 
-function formatGaussianSum(centers, weights, sigmas, fmt, decimals) {
+function formatGaussianTerms(centers, weights, sigmas, fmt, decimals) {
   const terms = [];
   const factor = 10 ** decimals;
   for (let i = 0; i < centers.length; i++) {
@@ -820,7 +820,11 @@ function formatGaussianSum(centers, weights, sigmas, fmt, decimals) {
     }
     terms.push({ isNeg, body });
   }
+  return terms;
+}
 
+function formatGaussianSum(centers, weights, sigmas, fmt, decimals) {
+  const terms = formatGaussianTerms(centers, weights, sigmas, fmt, decimals);
   if (terms.length === 0) {
     return "0";
   }
@@ -2686,6 +2690,24 @@ export function transformExtractedCells(extracted, options = {}) {
   };
 }
 
+function formatImageContourTerms(xs, weights, sigmas, offsetRel, decimals) {
+  const gaussianTerms = formatGaussianTerms(xs, weights, sigmas, "desmos", decimals);
+  const factor = 10 ** decimals;
+  const offRounded = Math.round(Number(offsetRel) * factor) / factor;
+  const includeOff = Math.abs(offRounded) >= 0.5 * (10 ** -decimals);
+  const terms = [];
+  if (includeOff) {
+    terms.push({
+      isNeg: offRounded < 0,
+      text: fmtNum(Math.abs(offRounded), decimals),
+    });
+  }
+  for (const t of gaussianTerms) {
+    terms.push({ isNeg: t.isNeg, text: t.body });
+  }
+  return terms;
+}
+
 function formatImageContourRel(xs, weights, sigmas, offsetRel, fmt, decimals) {
   const sumExpr = formatGaussianSum(xs, weights, sigmas, fmt, decimals);
   const factor = 10 ** decimals;
@@ -2757,6 +2779,10 @@ export function buildImageMeshColoringModel(cells, options = {}) {
       formatLowerRel: (fmt, dec) => formatImageContourRel(xs, c.wl, c.sigmas, l0Rel, fmt, dec),
       formatCenterRel: (fmt, dec) => formatImageContourRel(xs, wm, c.sigmas, m0Rel, fmt, dec),
       formatHalfAmp: (fmt, dec) => formatImageContourRel(xs, wh, c.sigmas, h0, fmt, dec),
+      formatUpperRelTerms: (dec) => formatImageContourTerms(xs, c.wu, c.sigmas, u0Rel, dec),
+      formatLowerRelTerms: (dec) => formatImageContourTerms(xs, c.wl, c.sigmas, l0Rel, dec),
+      formatCenterRelTerms: (dec) => formatImageContourTerms(xs, wm, c.sigmas, m0Rel, dec),
+      formatHalfAmpTerms: (dec) => formatImageContourTerms(xs, wh, c.sigmas, h0, dec),
     };
   });
 
@@ -2820,16 +2846,25 @@ export function buildImageMeshColoringModel(cells, options = {}) {
   });
 }
 
+function formatWindowDenomLatex(winA, winB, winAlpha, decimals) {
+  const alphaStr = fmtPositiveDenom(winAlpha, decimals);
+  const shiftA = formatLinearShift("x", winA, decimals);
+  const shiftB = formatLinearShift("x", winB, decimals);
+  const argA = shiftA === "x" ? "x" : `(${shiftA})`;
+  const argB = shiftB === "x" ? "x" : `(${shiftB})`;
+  return `\\left(1+e^{-${alphaStr}${argA}}\\right)\\left(1+e^{${alphaStr}${argB}}\\right)`;
+}
+
 function formatWindowExpr(winA, winB, winAlpha, fmt, decimals) {
+  if (fmt === "desmos") {
+    return `\\frac{1}{${formatWindowDenomLatex(winA, winB, winAlpha, decimals)}}`;
+  }
   const alphaStr = fmtPositiveDenom(winAlpha, decimals);
   const shiftA = formatLinearShift("x", winA, decimals);
   const shiftB = formatLinearShift("x", winB, decimals);
   const argA = shiftA === "x" ? "x" : `(${shiftA})`;
   const argB = shiftB === "x" ? "x" : `(${shiftB})`;
 
-  if (fmt === "desmos") {
-    return `\\frac{1}{\\left(1+e^{-${alphaStr}${argA}}\\right)\\left(1+e^{${alphaStr}${argB}}\\right)}`;
-  }
   if (fmt === "text") {
     return `(1/((1+e^(-${alphaStr}*${argA}))*(1+e^(${alphaStr}*${argB}))))`;
   }
@@ -3226,8 +3261,410 @@ export function formatMeshFormulaParts(model, fmt = "desmos", decimals = 4, targ
   return parts;
 }
 
+function splitTopLevelLatexSum(expr) {
+  const s = String(expr || "").trim();
+  if (!s || s === "0") return [];
+  const terms = [];
+  let depthBrace = 0;
+  let depthParen = 0;
+  let termStart = 0;
+  let currentNeg = false;
+  let i = 0;
+
+  if (s[0] === "-") {
+    currentNeg = true;
+    i = 1;
+    while (i < s.length && s[i] === " ") i++;
+    termStart = i;
+  } else if (s[0] === "+") {
+    i = 1;
+    while (i < s.length && s[i] === " ") i++;
+    termStart = i;
+  }
+
+  for (; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "\\" && (s.startsWith("\\left", i) || s.startsWith("\\right", i))) {
+      if (s.startsWith("\\left", i)) {
+        i += 4;
+      } else {
+        i += 5;
+      }
+      continue;
+    }
+    if (ch === "{") depthBrace++;
+    else if (ch === "}") depthBrace = Math.max(0, depthBrace - 1);
+    else if (ch === "(") depthParen++;
+    else if (ch === ")") depthParen = Math.max(0, depthParen - 1);
+    else if (depthBrace === 0 && depthParen === 0 && (ch === "+" || ch === "-")) {
+      const part = s.slice(termStart, i).trim();
+      if (part) terms.push({ isNeg: currentNeg, text: part });
+      currentNeg = ch === "-";
+      let next = i + 1;
+      while (next < s.length && s[next] === " ") next++;
+      termStart = next;
+      i = next - 1;
+    }
+  }
+  const tail = s.slice(termStart).trim();
+  if (tail) terms.push({ isNeg: currentNeg, text: tail });
+  return terms;
+}
+
+function formatSignedLatexTermsAligned(terms, termsPerLine = 3, contIndent = "  &\\quad ") {
+  if (!terms || terms.length === 0) {
+    return "0";
+  }
+  const perLine = Math.max(1, Math.floor(termsPerLine));
+  const lines = [];
+  for (let start = 0; start < terms.length; start += perLine) {
+    const slice = terms.slice(start, start + perLine);
+    if (start === 0) {
+      lines.push(
+        slice
+          .map((t, idx) =>
+            idx === 0 ? (t.isNeg ? `-${t.text}` : t.text) : t.isNeg ? ` - ${t.text}` : ` + ${t.text}`,
+          )
+          .join(""),
+      );
+    } else {
+      lines.push(
+        contIndent + slice.map((t) => (t.isNeg ? `- ${t.text}` : `+ ${t.text}`)).join(" "),
+      );
+    }
+  }
+  return lines.join(" \\\\\n");
+}
+
+function formatLatexItemsAligned(items, itemsPerLine = 3, contIndent = "  &\\quad ", firstIndent = "") {
+  if (!items || items.length === 0) {
+    return "0";
+  }
+  const perLine = Math.max(1, Math.floor(itemsPerLine));
+  const lines = [];
+  for (let start = 0; start < items.length; start += perLine) {
+    const slice = items.slice(start, start + perLine);
+    if (start === 0) {
+      lines.push(`${firstIndent}${slice.join(" + ")}`);
+    } else {
+      lines.push(`${contIndent}+ ${slice.join(" + ")}`);
+    }
+  }
+  return lines.join(" \\\\\n");
+}
+
+function resolveMarkdownStripTerms(strip, which, decimals) {
+  if (which === "yc" && typeof strip.formatCenterRelTerms === "function") {
+    return strip.formatCenterRelTerms(decimals);
+  }
+  if (which === "half" && typeof strip.formatHalfAmpTerms === "function") {
+    return strip.formatHalfAmpTerms(decimals);
+  }
+  if (which === "u" && typeof strip.formatUpperRelTerms === "function") {
+    return strip.formatUpperRelTerms(decimals);
+  }
+  if (which === "l" && typeof strip.formatLowerRelTerms === "function") {
+    return strip.formatLowerRelTerms(decimals);
+  }
+  if (which === "yc" || which === "half") {
+    const { ycRelExpr, halfAmpExpr } = resolveStripCenterHalfExpr(strip, "desmos", decimals);
+    return splitTopLevelLatexSum(which === "yc" ? ycRelExpr : halfAmpExpr);
+  }
+  const raw = which === "u" ? strip.formatUpperRel("desmos", decimals) : strip.formatLowerRel("desmos", decimals);
+  return splitTopLevelLatexSum(raw);
+}
+
+function wrapMarkdownParenBlock(innerAligned) {
+  if (!innerAligned.includes("\n")) {
+    return `\\bigl(${innerAligned}\\bigr)`;
+  }
+  return `\\bigl(\n    ${innerAligned.replace(/\n/g, "\n    ")}\n  \\bigr)`;
+}
+
+export function formatMarkdownFormula(model, decimals = 4, target = "f", options = {}) {
+  const { useHelpers = false, title = null, termsPerLine = 3 } = options || {};
+  if (target !== "f" && target !== "u" && target !== "l") {
+    throw new Error(`未対応の対象関数です: ${target}`);
+  }
+
+  const targetSym = target === "f" ? "f(x)" : `${target.toUpperCase()}(x)`;
+  const heading = title ? `# ${title}（ $y = ${targetSym}$ ）` : `# 塗り絵関数 $y = ${targetSym}$`;
+  const lines = [heading, ""];
+
+  const kStr = fmtNum(model.k, decimals);
+  const y0Factor = 10 ** decimals;
+  const y0Rounded = Math.round(Number(model.y0) * y0Factor) / y0Factor;
+  const y0Str = fmtNum(y0Rounded, decimals);
+  const includeY0 = Math.abs(y0Rounded) >= 10 ** -decimals;
+  const y0Prefix = includeY0 ? `${y0Str} + ` : "";
+
+  if (!model || !model.isMesh) {
+    lines.push(`- 出力方式: 単一セル 1 本数式`);
+    lines.push(`- パラメータ: $k = ${kStr}$ , $y_0 = ${y0Str}$`);
+    lines.push("");
+
+    const upperSigmas = model.upperSigmas || model.upperX.map(() => model.sigma);
+    const lowerSigmas = model.lowerSigmas || model.lowerX.map(() => model.sigma);
+    const uTerms = formatGaussianTerms(model.upperX, model.upperWeights, upperSigmas, "desmos", decimals).map(
+      (t) => ({ isNeg: t.isNeg, text: t.body }),
+    );
+    const lTerms = formatGaussianTerms(model.lowerX, model.lowerWeights, lowerSigmas, "desmos", decimals).map(
+      (t) => ({ isNeg: t.isNeg, text: t.body }),
+    );
+    const uAligned = formatSignedLatexTermsAligned(uTerms, termsPerLine, "    &\\qquad ");
+    const lAligned = formatSignedLatexTermsAligned(lTerms, termsPerLine, "    &\\qquad ");
+
+    let bodyAligned;
+    if (target === "u") {
+      bodyAligned = uAligned;
+    } else if (target === "l") {
+      bodyAligned = lAligned;
+    } else {
+      bodyAligned = [
+        `\\frac{1+\\sin(${kStr}x)}{2}\\Bigl(`,
+        `    ${uAligned} \\\\`,
+        `  &\\quad \\Bigr) + \\frac{1-\\sin(${kStr}x)}{2}\\Bigl(`,
+        `    ${lAligned}`,
+        `  \\Bigr)`,
+      ].join("\n");
+    }
+
+    if (!model.useWindow) {
+      if (!includeY0) {
+        lines.push("$$", "\\begin{aligned}", `y &= ${bodyAligned}`, "\\end{aligned}", "$$");
+      } else {
+        lines.push(
+          "$$",
+          "\\begin{aligned}",
+          `y &= ${y0Str} + \\Bigl[`,
+          `    ${bodyAligned}`,
+          "  \\Bigr]",
+          "\\end{aligned}",
+          "$$",
+        );
+      }
+      return lines.join("\n");
+    }
+
+    const winDenom = formatWindowDenomLatex(model.winA, model.winB, model.winAlpha, decimals);
+    lines.push(
+      "$$",
+      "\\begin{aligned}",
+      `y &= ${y0Prefix}\\frac{1}{${winDenom}} \\Bigl[`,
+      `    ${bodyAligned}`,
+      "  \\Bigr]",
+      "\\end{aligned}",
+      "$$",
+    );
+    return lines.join("\n");
+  }
+
+  if (model.meshMode === "height-scan") {
+    const wStr = fmtNum(model.omega, decimals);
+    const bStr = fmtNum(model.beta, decimals);
+    lines.push(
+      `- 出力方式: ${useHelpers && target === "f" ? "補助式あり（軽量・段階表記）" : "1 本数式（改行整形）"}`,
+    );
+    lines.push(`- セル数: ${model.stripCount}`);
+    lines.push(
+      `- パラメータ: $k = ${kStr}$ , $\\omega = ${wStr}$ , $\\beta = ${bStr}$ , $y_0 = ${y0Str}$`,
+    );
+    lines.push("");
+
+    const { csStr, yScanExpr, deltaStr } = buildHeightScanMeta(model, "desmos", decimals);
+
+    if (useHelpers && target === "f") {
+      lines.push("## 1. 縦スキャン関数", "");
+      lines.push("$$", `s(x) = ${yScanExpr}`, "$$", "");
+      lines.push("## 2. 各セルの輪郭・重み", "");
+
+      const qNames = [];
+      const qSqNames = [];
+      const mProdNames = [];
+      const aProdNames = [];
+
+      for (let sIdx = 0; sIdx < model.strips.length; sIdx++) {
+        const s = model.strips[sIdx];
+        const cellNum = sIdx + 1;
+        const aStr = fmtNum(s.a, decimals);
+        const bStrCell = fmtNum(s.b, decimals);
+        const winDenom = formatWindowDenomLatex(s.a, s.b, s.winAlpha, decimals);
+        const mTerms = resolveMarkdownStripTerms(s, "yc", decimals);
+        const hTerms = resolveMarkdownStripTerms(s, "half", decimals);
+        const mAligned = formatSignedLatexTermsAligned(mTerms, termsPerLine, "  &\\quad ");
+        const hAligned = formatSignedLatexTermsAligned(hTerms, termsPerLine, "  &\\quad ");
+
+        lines.push(`### セル ${cellNum}（ $x \\in [${aStr}, ${bStrCell}]$ ）`, "");
+        lines.push(
+          "$$",
+          "\\begin{aligned}",
+          `m_{${cellNum}}(x) &= ${mAligned} \\\\`,
+          `h_{${cellNum}}(x) &= ${hAligned} \\\\`,
+          `q_{${cellNum}}(x) &= \\frac{1}{${winDenom}\\left(1+\\left(${csStr}\\left(m_{${cellNum}}(x)-s(x)\\right)\\right)^{2}\\right)^{${HEIGHT_SCAN_POWER}}}`,
+          "\\end{aligned}",
+          "$$",
+          "",
+        );
+
+        const qRef = `q_{${cellNum}}(x)`;
+        qNames.push(qRef);
+        qSqNames.push(`${qRef}^{2}`);
+        mProdNames.push(`${qRef} m_{${cellNum}}(x)`);
+        aProdNames.push(`${qRef} h_{${cellNum}}(x)`);
+      }
+
+      const pPow = model.purityPower || HEIGHT_SCAN_PURITY_POWER;
+      const qAligned = formatLatexItemsAligned(qNames, 4, "  &\\quad ");
+      const mSumAligned = formatLatexItemsAligned(mProdNames, 3, "  &\\quad ");
+      const aSumAligned = formatLatexItemsAligned(aProdNames, 3, "  &\\quad ");
+      const pAligned =
+        qSqNames.length <= 4
+          ? `\\left(\\frac{${qSqNames.join(" + ")}}{Q(x)^{2}}\\right)^{${pPow}}`
+          : `\\frac{1}{Q(x)^{${2 * pPow}}} \\Bigl(\n${formatLatexItemsAligned(qSqNames, 4, "    &\\qquad ", "    ")}\n  \\Bigr)^{${pPow}}`;
+
+      lines.push("## 3. 合成関数と最終式", "");
+      lines.push(
+        "$$",
+        "\\begin{aligned}",
+        `Q(x) &= ${qAligned} + ${deltaStr} \\\\`,
+        `M(x) &= ${mSumAligned} \\\\`,
+        `A(x) &= ${aSumAligned} \\\\`,
+        `P(x) &= ${pAligned} \\\\`,
+        `y &= ${y0Prefix}\\frac{M(x) + A(x) P(x) \\sin\\left(${kStr}x\\right)}{Q(x)}`,
+        "\\end{aligned}",
+        "$$",
+      );
+      return lines.join("\n");
+    }
+
+    // 1-formula mode (height-scan without helper definitions)
+    const headingTitle = target === "f" ? "## 1 本数式" : `## ${target.toUpperCase()}(x) の式`;
+    lines.push(headingTitle, "");
+
+    const qInlineTerms = [];
+    const q2InlineTerms = [];
+    const mProdInlineTerms = [];
+    const aProdInlineTerms = [];
+    const uProdInlineTerms = [];
+    const lProdInlineTerms = [];
+
+    for (let sIdx = 0; sIdx < model.strips.length; sIdx++) {
+      const s = model.strips[sIdx];
+      const winDenom = formatWindowDenomLatex(s.a, s.b, s.winAlpha, decimals);
+      const mTerms = resolveMarkdownStripTerms(s, "yc", decimals);
+      const mAligned = formatSignedLatexTermsAligned(mTerms, termsPerLine, "  &\\qquad ");
+      const mWrapped = wrapMarkdownParenBlock(mAligned);
+      const cauchyFactor = `\\Bigl(1 + \\bigl(${csStr} \\cdot \\bigl(${mWrapped} - \\bigl(${yScanExpr}\\bigr)\\bigr)\\bigr)^{2}\\Bigr)^{-${HEIGHT_SCAN_POWER}}`;
+      const qInline = `\\frac{1}{${winDenom}} ${cauchyFactor}`;
+
+      qInlineTerms.push(qInline);
+      q2InlineTerms.push(`\\Bigl(${qInline}\\Bigr)^{2}`);
+
+      if (target === "f") {
+        const hTerms = resolveMarkdownStripTerms(s, "half", decimals);
+        const hAligned = formatSignedLatexTermsAligned(hTerms, termsPerLine, "  &\\qquad ");
+        const hWrapped = wrapMarkdownParenBlock(hAligned);
+        mProdInlineTerms.push(`${qInline} \\cdot ${mWrapped}`);
+        aProdInlineTerms.push(`${qInline} \\cdot ${hWrapped}`);
+      } else if (target === "u") {
+        const uTerms = resolveMarkdownStripTerms(s, "u", decimals);
+        const uAligned = formatSignedLatexTermsAligned(uTerms, termsPerLine, "  &\\qquad ");
+        uProdInlineTerms.push(`${qInline} \\cdot ${wrapMarkdownParenBlock(uAligned)}`);
+      } else {
+        const lTerms = resolveMarkdownStripTerms(s, "l", decimals);
+        const lAligned = formatSignedLatexTermsAligned(lTerms, termsPerLine, "  &\\qquad ");
+        lProdInlineTerms.push(`${qInline} \\cdot ${wrapMarkdownParenBlock(lAligned)}`);
+      }
+    }
+
+    const qDenomBlock = [
+      "\\Bigl[",
+      `    ${qInlineTerms.join(" \\\\\n    &\\qquad + ")} + ${deltaStr}`,
+      "  \\Bigr]",
+    ].join("\n");
+
+    if (target === "u" || target === "l") {
+      const numTerms = target === "u" ? uProdInlineTerms : lProdInlineTerms;
+      lines.push(
+        "$$",
+        "\\begin{aligned}",
+        `y &= ${y0Prefix}\\Bigl[`,
+        `    ${numTerms.join(" \\\\\n    &\\qquad + ")}`,
+        `  \\Bigr] \\cdot ${qDenomBlock}^{-1}`,
+        "\\end{aligned}",
+        "$$",
+      );
+      return lines.join("\n");
+    }
+
+    const pPow = model.purityPower || HEIGHT_SCAN_PURITY_POWER;
+    lines.push(
+      "$$",
+      "\\begin{aligned}",
+      `y &= ${y0Prefix}\\Bigl[`,
+      `    ${mProdInlineTerms.join(" \\\\\n    &\\qquad + ")} \\\\`,
+      `  &\\quad + \\Bigl(`,
+      `    ${aProdInlineTerms.join(" \\\\\n    &\\qquad + ")}`,
+      `  \\Bigr) \\\\`,
+      `  &\\quad \\cdot \\Bigl(`,
+      `    ${q2InlineTerms.join(" \\\\\n    &\\qquad + ")}`,
+      `  \\Bigr)^{${pPow}} ${qDenomBlock}^{-${2 * pPow}} \\sin\\left(${kStr}x\\right)`,
+      `  \\Bigr] \\cdot ${qDenomBlock}^{-1}`,
+      "\\end{aligned}",
+      "$$",
+    );
+    return lines.join("\n");
+  }
+
+  // Fallback for "holes" meshMode
+  const wStr = fmtNum(model.omega, decimals);
+  const bStr = fmtNum(model.beta, decimals);
+  lines.push(`- 出力方式: 穴切り抜き 1 本数式（改行整形）`);
+  lines.push(`- パラメータ: $k = ${kStr}$ , $\\omega = ${wStr}$ , $\\beta = ${bStr}$ , $y_0 = ${y0Str}$`);
+  lines.push("");
+
+  const switchExpr = formatSwitchExpr(model.omega, model.beta, "desmos", decimals);
+  const { uExpr, lExpr } = formatEffectiveFillExprs(
+    model.fillModels[0],
+    model.holeModels,
+    switchExpr,
+    "desmos",
+    decimals,
+    true,
+  );
+  const uAligned = formatSignedLatexTermsAligned(splitTopLevelLatexSum(uExpr), termsPerLine, "    &\\qquad ");
+  const lAligned = formatSignedLatexTermsAligned(splitTopLevelLatexSum(lExpr), termsPerLine, "    &\\qquad ");
+
+  if (target === "u" || target === "l") {
+    lines.push(
+      "$$",
+      "\\begin{aligned}",
+      `y &= ${target === "u" ? uAligned : lAligned}`,
+      "\\end{aligned}",
+      "$$",
+    );
+    return lines.join("\n");
+  }
+
+  lines.push(
+    "$$",
+    "\\begin{aligned}",
+    `y &= \\frac{1+\\sin(${kStr}x)}{2}\\Bigl(`,
+    `    ${uAligned} \\\\`,
+    `  &\\quad \\Bigr) + \\frac{1-\\sin(${kStr}x)}{2}\\Bigl(`,
+    `    ${lAligned}`,
+    `  \\Bigr)`,
+    "\\end{aligned}",
+    "$$",
+  );
+  return lines.join("\n");
+}
+
 export function formatMeshFormula(model, fmt = "desmos", decimals = 4, target = "f", options = {}) {
   const { useHelpers = false } = options || {};
+  if (fmt === "markdown") {
+    return formatMarkdownFormula(model, decimals, target, options);
+  }
   if (fmt !== "desmos" && fmt !== "text" && fmt !== "python") {
     throw new Error(`未対応の出力形式です: ${fmt}`);
   }
