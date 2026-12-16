@@ -10,6 +10,7 @@ import {
   DEFAULT_MESH_BETA,
   extractMeshCellsFromMask,
   formatFormula,
+  formatMarkdownFormula,
   formatMeshFormula,
   formatMeshFormulaParts,
   getPointsCenter,
@@ -1489,4 +1490,104 @@ test("extractMeshCellsFromMask & buildImageMeshColoringModel: prevents RBF overs
     leftCap.evalWin(seamX) >= 0.45 && topArc.evalWin(seamX) >= 0.45,
     `Expected evalWin >= 0.45 at seam, got left=${leftCap.evalWin(seamX)}, top=${topArc.evalWin(seamX)}`,
   );
+});
+
+test("formatMarkdownFormula: generates line-broken aligned LaTeX Markdown for single, helper, and 1-formula modes without invalid line breaks", () => {
+  const assertMarkdownHygiene = (md) => {
+    const lines = md.split(/\r?\n/);
+    let inAligned = false;
+    let inDisp = false;
+    for (let idx = 0; idx < lines.length; idx++) {
+      const line = lines[idx];
+      if (line.trim() === "$$") {
+        inDisp = !inDisp;
+        continue;
+      }
+      if (line.trim() === "\\begin{aligned}") {
+        inAligned = true;
+        continue;
+      }
+      if (line.trim() === "\\end{aligned}") {
+        inAligned = false;
+        continue;
+      }
+      if (inAligned) {
+        // Every line break inside aligned must leave \left and \right balanced on each line
+        const leftCount = (line.match(/\\left(?![A-Za-z])/g) || []).length;
+        const rightCount = (line.match(/\\right(?![A-Za-z])/g) || []).length;
+        assert.equal(
+          leftCount,
+          rightCount,
+          `Unbalanced \\left (${leftCount}) / \\right (${rightCount}) on aligned line ${idx + 1}: ${line}`,
+        );
+      } else if (!inDisp) {
+        // Inline $ ... $ must not touch Japanese characters or **
+        for (let j = 0; j < line.length; j++) {
+          if (line[j] === "$" && line[j + 1] !== "$") {
+            const prev = line[j - 1] || "";
+            const next = line[j + 1] || "";
+            assert.ok(
+              !/[\u3000-\u9FFF\uFF00-\uFFEF]/.test(prev) && !/[\u3000-\u9FFF\uFF00-\uFFEF]/.test(next),
+              `Inline $ touches full-width char on line ${idx + 1}: ${line}`,
+            );
+            assert.ok(
+              !(prev === "*" && line[j - 2] === "*") && !(next === "*" && line[j + 2] === "*"),
+              `Inline $ touches bold ** on line ${idx + 1}: ${line}`,
+            );
+          }
+        }
+      }
+    }
+    assert.equal(inDisp, false, "Unclosed $$ display math block");
+    assert.equal(inAligned, false, "Unclosed \\begin{aligned} block");
+  };
+
+  // 1) Single-curve model (!isMesh)
+  const pts = [];
+  for (let i = 0; i < 16; i++) {
+    const x = -2 + (4 * i) / 15;
+    pts.push([x, 1 + 0.5 * Math.sin(2 * x)]);
+  }
+  for (let i = 15; i >= 0; i--) {
+    const x = -2 + (4 * i) / 15;
+    pts.push([x, -1 + 0.4 * Math.cos(2 * x)]);
+  }
+  const split = splitPointsByCurve(pts, 0, pts.length - 1, "shared");
+  const singleModel = buildColoringModel(split, { y0: 0, useWindow: true });
+  const mdSingle = formatMarkdownFormula(singleModel, 4, "f", { title: "single_test" });
+  assert.ok(mdSingle.includes("# single_test（ $y = f(x)$ ）"));
+  assert.ok(mdSingle.includes("\\begin{aligned}") && mdSingle.includes("\\\\\n"));
+  assertMarkdownHygiene(mdSingle);
+  assert.equal(formatMeshFormula(singleModel, "markdown", 4, "f", { title: "single_test" }), mdSingle);
+
+  // 2) Height-scan mesh with > 4 strips (5 strips via donut + extra band) -> helper and 1-formula Markdown
+  const w = 160;
+  const h = 160;
+  const mask = new Uint8Array(w * h);
+  for (let py = 0; py < h; py++) {
+    for (let px = 0; px < w; px++) {
+      const r = Math.hypot(px - 60, py - 80);
+      if (r <= 48 && r >= 22) mask[py * w + px] = 1; // 4 cells
+      if (px >= 120 && px <= 148 && py >= 40 && py <= 120) mask[py * w + px] = 1; // +1 cell = 5 cells
+    }
+  }
+  const ex = extractMeshCellsFromMask(mask, w, h, { colStep: 2, minRunPx: 2 });
+  const meshModel = buildImageMeshColoringModel(ex.cells, { y0: 0 });
+  assert.ok(meshModel.stripCount >= 5);
+
+  const mdHelpers = formatMarkdownFormula(meshModel, 4, "f", { useHelpers: true, title: "donut_plus" });
+  assert.ok(mdHelpers.includes("## 1. 縦スキャン関数"));
+  assert.ok(mdHelpers.includes("s(x) = "));
+  assert.ok(mdHelpers.includes("m_{1}(x) &="));
+  assert.ok(mdHelpers.includes("Q(x) &="));
+  assert.ok(!mdHelpers.includes("s\\left(x,u\\right)") && !mdHelpers.includes("s(x,u)"));
+  assert.ok(mdHelpers.includes("\\frac{1}{Q(x)^{"));
+  assertMarkdownHygiene(mdHelpers);
+
+  const mdOneLine = formatMarkdownFormula(meshModel, 4, "f", { useHelpers: false, title: "donut_plus" });
+  assert.ok(mdOneLine.includes("## 1 本数式"));
+  assert.ok(!mdOneLine.includes("s(x) =") && !mdOneLine.includes("Q(x) &="));
+  assert.ok(mdOneLine.includes("\\begin{aligned}") && mdOneLine.includes("\\\\\n"));
+  assertMarkdownHygiene(mdOneLine);
+  assert.equal(formatMeshFormula(meshModel, "markdown", 4, "f", { useHelpers: false, title: "donut_plus" }), mdOneLine);
 });

@@ -54,6 +54,11 @@ const server = http.createServer(async (req, res) => {
     let filePath = resolved;
     const stat = await fs.stat(filePath).catch(() => null);
     if (stat && stat.isDirectory()) {
+      if (!urlPath.endsWith("/")) {
+        res.writeHead(301, { Location: `${urlPath}/` });
+        res.end();
+        return;
+      }
       filePath = path.join(filePath, "index.html");
     }
 
