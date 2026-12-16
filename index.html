@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="画像や手描きイラストを1本の連続な陽関数 y = f(x) に変換するWebアプリ" />
+  <meta name="theme-color" content="#4c46d8" />
+  <title>1本数式 塗り絵関数ジェネレーター</title>
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="icon" type="image/png" href="./icon.png" />
+  <link rel="apple-touch-icon" href="./icon.png" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="toolbar">
+      <div class="toolbar-actions">
+        <button id="btn-open-image" type="button" class="primary">画像を開く</button>
+        <input id="image-file-fallback" type="file" accept="image/*" class="hidden" />
+      </div>
+
+      <div class="toolbar-divider"></div>
+
+      <div class="mode-group" role="radiogroup" aria-label="編集モード">
+        <label class="mode-pill">
+          <input type="radio" name="mode" value="view" checked />
+          <span>表示・移動</span>
+        </label>
+        <label class="mode-pill">
+          <input type="radio" name="mode" value="draw" />
+          <span>黒ブラシ</span>
+        </label>
+        <label class="mode-pill">
+          <input type="radio" name="mode" value="erase" />
+          <span>消しゴム</span>
+        </label>
+      </div>
+
+      <div id="brush-size-control" class="brush-size-control">
+        <label for="input-brush-size">太さ</label>
+        <input id="input-brush-size" type="range" min="2" max="36" step="1" value="12" />
+        <span id="brush-size-val" class="img-range-val">12</span>
+      </div>
+
+      <div class="toolbar-divider"></div>
+
+      <div class="toolbar-actions">
+        <button id="btn-undo" type="button" class="icon-btn" title="元に戻す (Ctrl+Z)" aria-label="元に戻す">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 14L4 9l5-5" />
+            <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
+          </svg>
+        </button>
+        <button id="btn-redo" type="button" class="icon-btn" title="やり直す (Ctrl+Y)" aria-label="やり直す">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M15 14l5-5-5-5" />
+            <path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13" />
+          </svg>
+        </button>
+        <button id="btn-reset-view" type="button">表示リセット</button>
+        <button id="btn-clear" type="button">クリア</button>
+      </div>
+    </header>
+
+    <main class="middle">
+      <section class="canvas-wrap" id="canvas-wrap">
+        <canvas id="plot-canvas"></canvas>
+        <canvas id="paint-overlay-canvas"></canvas>
+        <div id="brush-cursor" class="brush-cursor hidden" aria-hidden="true"></div>
+        <div id="drop-overlay" class="drop-overlay hidden">画像をドロップして読み込み</div>
+        <div id="plot-legend" class="plot-legend hidden" aria-label="表示切替"></div>
+      </section>
+
+      <aside class="side-panel">
+        <h2 class="panel-title">設定・操作</h2>
+
+        <div id="source-card" class="source-card">
+          <div class="source-card-top">
+            <span id="source-badge" class="source-badge is-empty">未選択</span>
+            <span id="source-name" class="source-name">画像または手描き</span>
+          </div>
+          <div id="source-meta" class="source-meta">画像を開くか、黒ブラシで描いて変換します</div>
+        </div>
+
+        <details class="settings-section" open>
+          <summary class="settings-summary">画像設定</summary>
+          <div class="settings-body">
+            <div id="image-binary-controls" class="image-binary-controls is-disabled">
+              <div class="field-group">
+                <div class="field-header-row">
+                  <label for="img-threshold">2値化しきい値</label>
+                  <span id="img-threshold-val" class="img-range-val">128</span>
+                </div>
+                <input id="img-threshold" type="range" min="1" max="254" value="128" />
+              </div>
+
+              <div class="field-group">
+                <label class="check-label">
+                  <input id="img-invert" type="checkbox" />
+                  <span>白黒反転（明るい部分を塗る）</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label for="img-resolution">読み込み解像度</label>
+              <select id="img-resolution">
+                <option value="320">標準（最大320px・軽め）</option>
+                <option value="640" selected>高精細（最大640px・標準）</option>
+                <option value="1024">超高精細（最大1024px・重め）</option>
+              </select>
+            </div>
+          </div>
+        </details>
+
+        <details class="settings-section">
+          <summary class="settings-summary">セル設定</summary>
+          <div class="settings-body">
+            <div class="field-group">
+              <label for="img-detail">細かさ（セル上限）</label>
+              <select id="img-detail">
+                <option value="light">軽め（最大35セル）</option>
+                <option value="standard">標準（最大75セル）</option>
+                <option value="high">高精細（最大120セル）</option>
+                <option value="ultra">超高精細（最大200セル）</option>
+                <option value="extreme">極細（最大600セル）</option>
+                <option value="max">最大（最大1200セル）</option>
+                <option value="unlimited" selected>無制限（すべて抽出）</option>
+                <option value="custom">数値指定...</option>
+              </select>
+            </div>
+
+            <div id="img-custom-cells-wrap" class="field-group hidden">
+              <label for="img-custom-cells">カスタムセル上限（1〜5000）</label>
+              <input id="img-custom-cells" type="number" min="1" max="5000" step="10" value="500" />
+            </div>
+
+            <div class="field-group">
+              <label for="input-min-cell-pts" title="直線セルの最小点数です。小さくすると数式が軽くなり、曲線は最大32点まで自動で増えます。">最小点数（セルあたり・2〜32）</label>
+              <input id="input-min-cell-pts" type="number" min="2" max="32" step="1" value="12" />
+            </div>
+          </div>
+        </details>
+
+        <details class="settings-section">
+          <summary class="settings-summary">位置・サイズ</summary>
+          <div class="settings-body">
+            <div class="field-group">
+              <label title="絵全体の中心座標です。値を変えると座標平面上の位置が移動します。">絵の位置（中心）</label>
+              <div class="coord-inputs">
+                <label class="coord-field">
+                  <span>x</span>
+                  <input id="input-pos-x" type="number" step="any" disabled />
+                </label>
+                <label class="coord-field">
+                  <span>y</span>
+                  <input id="input-pos-y" type="number" step="any" disabled />
+                </label>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <div class="field-header-row">
+                <label title="絵全体の横幅と高さです。中心を基準に拡大・縮小します。">絵のサイズ</label>
+                <label class="check-label">
+                  <input id="chk-lock-aspect" type="checkbox" checked />
+                  <span>比率固定</span>
+                </label>
+              </div>
+              <div class="coord-inputs">
+                <label class="coord-field">
+                  <span>幅</span>
+                  <input id="input-size-w" type="number" step="any" min="0.01" disabled />
+                </label>
+                <label class="coord-field">
+                  <span>高さ</span>
+                  <input id="input-size-h" type="number" step="any" min="0.01" disabled />
+                </label>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label title="黒ブラシで描ける枠の横幅・高さです。既存の絵は引き伸ばさず枠だけ広げます。">キャンバスサイズ（手描き）</label>
+              <div class="coord-inputs">
+                <label class="coord-field">
+                  <span>幅</span>
+                  <input id="input-canvas-w" type="number" step="any" min="0.5" value="10" />
+                </label>
+                <label class="coord-field">
+                  <span>高さ</span>
+                  <input id="input-canvas-h" type="number" step="any" min="0.5" value="10" />
+                </label>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <details class="settings-section">
+          <summary class="settings-summary">数式パラメータ</summary>
+          <div class="settings-body">
+            <div class="field-group">
+              <label for="input-k">k（波の細かさ）</label>
+              <div class="input-with-check">
+                <input id="input-k" type="number" step="any" min="0.1" value="" readonly />
+                <label class="check-label">
+                  <input id="chk-auto-k" type="checkbox" checked />
+                  <span>自動</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label for="input-omega">ω（メッシュ切替）</label>
+              <div class="input-with-check">
+                <input id="input-omega" type="number" step="any" min="0.1" value="" readonly />
+                <label class="check-label">
+                  <input id="chk-auto-omega" type="checkbox" checked />
+                  <span>自動</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label for="input-beta">β（切替の鋭さ）</label>
+              <div class="input-with-check">
+                <input id="input-beta" type="number" step="any" min="1" value="" readonly />
+                <label class="check-label">
+                  <input id="chk-auto-beta" type="checkbox" checked />
+                  <span>自動</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label for="input-y0">収束値 y₀</label>
+              <input id="input-y0" type="number" step="any" value="0" />
+            </div>
+          </div>
+        </details>
+
+        <div class="field-group">
+          <label for="select-format">出力形式</label>
+          <select id="select-format">
+            <option value="desmos">LaTeX</option>
+            <option value="text">標準数式 (テキスト)</option>
+            <option value="python">Python (NumPy)</option>
+          </select>
+          <label class="check-label" title="セルごとの中間式 s(x), m_i(x), h_i(x), q_i(x) に分けて出力し、式を大幅に短く軽くします（Desmos等へ複数行のまま貼り付け可能）。">
+            <input id="chk-helper-formulas" type="checkbox" />
+            <span>補助式あり（軽量出力）</span>
+          </label>
+        </div>
+
+        <div class="side-buttons">
+          <button id="btn-generate" type="button" class="primary" title="関数を生成 (Enter)">関数を生成</button>
+          <button id="btn-copy" type="button">数式をコピー</button>
+        </div>
+
+        <details class="settings-section">
+          <summary class="settings-summary">使い方・操作</summary>
+          <div class="settings-body">
+            <div class="guide-box">
+              <p class="guide-heading">使い方</p>
+              <ol>
+                <li>「画像を開く」・ドロップ・<code>Ctrl+V</code> で下絵を表示</li>
+                <li>「黒ブラシ / 消しゴム」で直接描いたり修正</li>
+                <li>「関数を生成」(Enter) で1本数式に変換</li>
+              </ol>
+              <p class="guide-heading">表示操作</p>
+              <ul>
+                <li>ホイール / 2本指ピンチ：拡大・縮小</li>
+                <li>左ドラッグ(表示) / 右ドラッグ：移動</li>
+                <li><code>[</code> <code>]</code> キー：ブラシ太さ変更</li>
+              </ul>
+            </div>
+          </div>
+        </details>
+      </aside>
+    </main>
+
+    <footer class="bottom-bar">
+      <div class="formula-header">
+        <label id="formula-label" for="formula-output">生成された数式 (y = f(x)):</label>
+      </div>
+      <textarea id="formula-output" readonly rows="3" spellcheck="false" placeholder="ここに生成された数式が表示されます"></textarea>
+      <div id="status-bar" class="status-bar">
+        「画像を開く」（または画像をドロップ）するか、「黒ブラシ」で絵を描いて「関数を生成」を押してください。
+      </div>
+    </footer>
+  </div>
+
+  <script type="module" src="./renderer.js"></script>
+</body>
+</html>
