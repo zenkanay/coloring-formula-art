@@ -246,6 +246,10 @@
             <option value="text">標準数式 (テキスト)</option>
             <option value="python">Python (NumPy)</option>
           </select>
+          <label class="check-label" title="セルごとの中間式 s(x), m_i(x), h_i(x), q_i(x) に分けて出力し、式を大幅に短く軽くします（Desmos等へ複数行のまま貼り付け可能）。">
+            <input id="chk-helper-formulas" type="checkbox" />
+            <span>補助式あり（軽量出力）</span>
+          </label>
         </div>
 
         <div class="side-buttons">
@@ -277,7 +281,7 @@
 
     <footer class="bottom-bar">
       <div class="formula-header">
-        <label for="formula-output">生成された数式 (y = f(x)):</label>
+        <label id="formula-label" for="formula-output">生成された数式 (y = f(x)):</label>
       </div>
       <textarea id="formula-output" readonly rows="3" spellcheck="false" placeholder="ここに生成された数式が表示されます"></textarea>
       <div id="status-bar" class="status-bar">

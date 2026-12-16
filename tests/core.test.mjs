@@ -23,16 +23,23 @@ import {
 } from "../src/core.js";
 
 function evalPythonFormulaAt(formulaStr, x) {
-  assert.ok(formulaStr.startsWith("y = "));
-  const expr = formulaStr
-    .slice(4)
-    .replace(/\bnp\.arccos\(/g, "Math.acos(")
-    .replace(/\bnp\.sin\(/g, "Math.sin(")
-    .replace(/\bnp\.cos\(/g, "Math.cos(")
-    .replace(/\bnp\.tanh\(/g, "Math.tanh(")
-    .replace(/\bnp\.exp\(/g, "Math.exp(")
-    .replace(/\bnp\.pi\b/g, "Math.PI");
-  const fn = new Function("x", `return ${expr};`);
+  const lines = String(formulaStr)
+    .trim()
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  assert.ok(lines.length >= 1 && lines[lines.length - 1].startsWith("y = "));
+  const bodyLines = lines.map((line) => {
+    const jsLine = line
+      .replace(/\bnp\.arccos\(/g, "Math.acos(")
+      .replace(/\bnp\.sin\(/g, "Math.sin(")
+      .replace(/\bnp\.cos\(/g, "Math.cos(")
+      .replace(/\bnp\.tanh\(/g, "Math.tanh(")
+      .replace(/\bnp\.exp\(/g, "Math.exp(")
+      .replace(/\bnp\.pi\b/g, "Math.PI");
+    return jsLine.startsWith("y = ") ? `return ${jsLine.slice(4)};` : `const ${jsLine};`;
+  });
+  const fn = new Function("x", bodyLines.join("\n"));
   return fn(x);
 }
 
@@ -1269,4 +1276,59 @@ test("extractMeshCellsFromMask: configurable minPointsPerCell=2 keeps flat cells
     exWavy2.cells[0].xs.length >= 13 && exWavy2.cells[0].xs.length <= 32,
     `Expected wavy cell with minPointsPerCell=2 to adapt between 13..32 pts, got ${exWavy2.cells[0].xs.length}`,
   );
+});
+
+test("buildImageMeshColoringModel & formatMeshFormula: pre-combined (m_i, h_i) and useHelpers mode are much shorter with exact parity", () => {
+  // Vertically symmetric horizontal band -> (w_u + w_l)/2 cancels Gaussians in m_i(x)
+  const w = 100;
+  const h = 80;
+  const symMask = new Uint8Array(w * h);
+  for (let py = 20; py <= 59; py++) {
+    for (let px = 10; px < 90; px++) {
+      symMask[py * w + px] = 1;
+    }
+  }
+  const exSym = extractMeshCellsFromMask(symMask, w, h, { colStep: 1, minRunPx: 2 });
+  const mSym = buildImageMeshColoringModel(exSym.cells, { y0: 0 });
+  const singleSym = formatMeshFormula(mSym, "desmos", 4, "f");
+  assert.ok(!singleSym.includes("0.5\\left("), "Should emit pre-combined m_i/h_i without 0.5*(U+L) expansion");
+
+  // Multi-cell donut mask to test helper mode across all 3 formats + fast evalColoringRange parity
+  const dSize = 80;
+  const donutMask = new Uint8Array(dSize * dSize);
+  for (let py = 0; py < dSize; py++) {
+    for (let px = 0; px < dSize; px++) {
+      const r = Math.hypot(px - 40, py - 40);
+      if (r <= 30 && r >= 12) donutMask[py * dSize + px] = 1;
+    }
+  }
+  const exDonut = extractMeshCellsFromMask(donutMask, dSize, dSize, { colStep: 2, minRunPx: 2 });
+  const mDonut = buildImageMeshColoringModel(exDonut.cells, { y0: 1.5 });
+
+  // Verify fast evalCenterHalfInto range evaluation matches scalar evalColoring exactly
+  const batch = mDonut.evalColoringRange(-5.0, 5.0, 41);
+  for (let i = 0; i < 41; i++) {
+    const xv = -5.0 + (10.0 * i) / 40;
+    assert.ok(Math.abs(batch[i] - mDonut.evalColoring(xv)) < 1e-12);
+  }
+
+  const singleLatex = formatMeshFormula(mDonut, "desmos", 4, "f", { useHelpers: false });
+  const helperLatex = formatMeshFormula(mDonut, "desmos", 4, "f", { useHelpers: true });
+  const helperText = formatMeshFormula(mDonut, "text", 4, "f", { useHelpers: true });
+  const helperPy = formatMeshFormula(mDonut, "python", 4, "f", { useHelpers: true });
+
+  assert.ok(
+    helperLatex.length < singleLatex.length * 0.45,
+    `Expected helper LaTeX (${helperLatex.length}) to be < 45% of single (${singleLatex.length})`,
+  );
+  assert.ok(helperLatex.includes("s\\left(x\\right) ="));
+  assert.ok(helperLatex.includes("m_{1}\\left(x\\right) ="));
+  assert.ok(helperLatex.includes("Q\\left(x\\right) ="));
+  assert.ok(helperText.includes("s(x) =") && helperText.includes("Q(x) ="));
+
+  for (const xv of [-6.0, -3.5, -1.2, 0.0, 0.05, 1.5, 3.5, 6.0]) {
+    const pyVal = evalPythonFormulaAt(helperPy, xv);
+    const modVal = mDonut.evalColoring(xv);
+    assert.ok(Math.abs(pyVal - modVal) < 1e-2, `Helper Python mismatch at x=${xv}: py=${pyVal}, mod=${modVal}`);
+  }
 });

@@ -83,9 +83,11 @@ const inputBeta = document.getElementById("input-beta");
 const chkAutoBeta = document.getElementById("chk-auto-beta");
 const inputY0 = document.getElementById("input-y0");
 const selectFormat = document.getElementById("select-format");
+const chkHelperFormulas = document.getElementById("chk-helper-formulas");
 const btnGenerate = document.getElementById("btn-generate");
 const btnCopy = document.getElementById("btn-copy");
 
+const formulaLabel = document.getElementById("formula-label");
 const formulaOutput = document.getElementById("formula-output");
 const statusBar = document.getElementById("status-bar");
 
@@ -1002,13 +1004,19 @@ function resetView(redraw = true) {
 }
 
 function updateDisplayedFormula() {
+  const useHelpers = Boolean(chkHelperFormulas?.checked);
+  if (formulaLabel) {
+    formulaLabel.textContent = useHelpers
+      ? "生成された数式 (補助式あり・軽量):"
+      : "生成された数式 (y = f(x)):";
+  }
   if (!state.modelResult) {
     state.formulaText = "";
     formulaOutput.value = "";
     return;
   }
   const fmt = selectFormat.value;
-  state.formulaText = formatMeshFormula(state.modelResult, fmt, 4, "f");
+  state.formulaText = formatMeshFormula(state.modelResult, fmt, 4, "f", { useHelpers });
   formulaOutput.value = state.formulaText;
 }
 
@@ -2326,6 +2334,13 @@ inputCanvasW.addEventListener("change", applyCanvasSizeFromInputs);
 inputCanvasH.addEventListener("change", applyCanvasSizeFromInputs);
 
 selectFormat.addEventListener("change", updateDisplayedFormula);
+chkHelperFormulas.addEventListener("change", () => {
+  updateDisplayedFormula();
+  if (state.modelResult) {
+    const modeLabel = chkHelperFormulas.checked ? "補助式あり（軽量）" : "1本数式";
+    setStatus(`${modeLabel}出力に切り替えました（${state.formulaText.length.toLocaleString()}文字）。`);
+  }
+});
 
 btnGenerate.addEventListener("click", () => {
   convertAndGenerate({ pushHistory: true, autoResetView: false });
@@ -2339,7 +2354,8 @@ btnCopy.addEventListener("click", async () => {
   try {
     await writeClipboard(state.formulaText);
     const fmtLabel = selectFormat.options[selectFormat.selectedIndex]?.text || "";
-    setStatus(`数式 f(x) (${fmtLabel}) をクリップボードにコピーしました。`);
+    const helperTag = chkHelperFormulas.checked ? "・補助式あり" : "";
+    setStatus(`数式 f(x) (${fmtLabel}${helperTag}) をクリップボードにコピーしました。`);
   } catch (err) {
     setStatus(`クリップボードコピーに失敗しました: ${err.message}`);
   }
