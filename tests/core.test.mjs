@@ -11,6 +11,7 @@ import {
   extractMeshCellsFromMask,
   formatFormula,
   formatMeshFormula,
+  formatMeshFormulaParts,
   getPointsCenter,
   getPointsSize,
   movePointsCenterTo,
@@ -1321,9 +1322,11 @@ test("buildImageMeshColoringModel & formatMeshFormula: pre-combined (m_i, h_i) a
     helperLatex.length < singleLatex.length * 0.45,
     `Expected helper LaTeX (${helperLatex.length}) to be < 45% of single (${singleLatex.length})`,
   );
-  assert.ok(helperLatex.includes("s\\left(x\\right) ="));
-  assert.ok(helperLatex.includes("m_{1}\\left(x\\right) ="));
-  assert.ok(helperLatex.includes("Q\\left(x\\right) ="));
+  assert.ok(helperLatex.includes("s\\left(x,u\\right) ="));
+  assert.ok(helperLatex.includes("m_{1}\\left(x,u\\right) ="));
+  assert.ok(helperLatex.includes("Q\\left(x,u\\right) ="));
+  assert.ok(helperLatex.includes("M\\left(x,0\\right)") && helperLatex.includes("Q\\left(x,0\\right)"));
+  assert.ok(!helperLatex.includes("s\\left(x\\right) =") && !helperLatex.includes("Q\\left(x\\right) ="));
   assert.ok(helperText.includes("s(x) =") && helperText.includes("Q(x) ="));
 
   for (const xv of [-6.0, -3.5, -1.2, 0.0, 0.05, 1.5, 3.5, 6.0]) {
@@ -1331,4 +1334,159 @@ test("buildImageMeshColoringModel & formatMeshFormula: pre-combined (m_i, h_i) a
     const modVal = mDonut.evalColoring(xv);
     assert.ok(Math.abs(pyVal - modVal) < 1e-2, `Helper Python mismatch at x=${xv}: py=${pyVal}, mod=${modVal}`);
   }
+
+  // Structured parts API matches joined helper output across all formats
+  const partsLatex = formatMeshFormulaParts(mDonut, "desmos", 4, "f");
+  assert.equal(partsLatex.length, 3 * mDonut.stripCount + 6);
+  assert.equal(partsLatex[0].label, "s(x,u)");
+  assert.equal(partsLatex[0].isFinal, false);
+  assert.equal(partsLatex[partsLatex.length - 1].label, "y = f(x)");
+  assert.equal(partsLatex[partsLatex.length - 1].isFinal, true);
+  assert.equal(partsLatex.map((p) => p.formula).join("\n"), helperLatex);
+
+  const partsPy = formatMeshFormulaParts(mDonut, "python", 4, "f");
+  assert.equal(partsPy[0].label, "s");
+  assert.equal(partsPy[partsPy.length - 1].label, "y");
+  assert.equal(partsPy.map((p) => p.formula).join("\n"), helperPy);
+});
+
+test("extractMeshCellsFromMask: avoids unnecessary cell splits on circles, donuts, steep thin lines, and 1-col noise while splitting real jumps", () => {
+  // 1) Solid filled circle (80x80) -> single cell (no tip over-splitting)
+  const w1 = 80;
+  const h1 = 80;
+  const circleMask = new Uint8Array(w1 * h1);
+  for (let py = 0; py < h1; py++) {
+    for (let px = 0; px < w1; px++) {
+      if (Math.hypot(px - 40, py - 40) <= 30) {
+        circleMask[py * w1 + px] = 1;
+      }
+    }
+  }
+  const exCircle = extractMeshCellsFromMask(circleMask, w1, h1, { colStep: 1, minRunPx: 2 });
+  assert.equal(exCircle.cells.length, 1, `Expected 1 cell for solid circle, got ${exCircle.cells.length}`);
+
+  // 2) Donut (80x80) -> topologically minimal 4 cells (left cap, top arc, bottom arc, right cap)
+  const donutMask = new Uint8Array(w1 * h1);
+  for (let py = 0; py < h1; py++) {
+    for (let px = 0; px < w1; px++) {
+      const r = Math.hypot(px - 40, py - 40);
+      if (r <= 30 && r >= 12) {
+        donutMask[py * w1 + px] = 1;
+      }
+    }
+  }
+  const exDonut = extractMeshCellsFromMask(donutMask, w1, h1, { colStep: 1, minRunPx: 2 });
+  assert.equal(exDonut.cells.length, 4, `Expected minimal 4 cells for donut, got ${exDonut.cells.length}`);
+
+  // 3) Steep thin diagonal stroke (80x80, slope 2, ~3px vertical thickness -> 8-neighbor diagonal touch) -> 1 cell
+  const diagMask = new Uint8Array(w1 * h1);
+  for (let px = 20; px <= 50; px++) {
+    const yc = Math.round(70 - 2.0 * (px - 20));
+    for (let dy = -1; dy <= 1; dy++) {
+      const py = yc + dy;
+      if (py >= 0 && py < h1) diagMask[py * w1 + px] = 1;
+    }
+  }
+  const exDiag = extractMeshCellsFromMask(diagMask, w1, h1, { colStep: 1, minRunPx: 2 });
+  assert.equal(exDiag.cells.length, 1, `Expected 1 cell for steep diagonal stroke, got ${exDiag.cells.length}`);
+
+  // 4) Horizontal band with a detached 1-column noise spur causing temporary 2-run split -> stitched into 1 cell
+  const noiseMask = new Uint8Array(w1 * h1);
+  for (let px = 10; px <= 70; px++) {
+    for (let py = 35; py <= 55; py++) {
+      noiseMask[py * w1 + px] = 1;
+    }
+  }
+  // 1-column noise speck at px = 40 above the band
+  for (let py = 18; py <= 24; py++) {
+    noiseMask[py * w1 + 40] = 1;
+  }
+  const exNoise = extractMeshCellsFromMask(noiseMask, w1, h1, { colStep: 1, minRunPx: 2 });
+  assert.equal(exNoise.cells.length, 1, `Expected 1-col noise split to stitch to 1 cell, got ${exNoise.cells.length}`);
+
+  // 5) L-shaped sharp vertical step (>= 30% of span) -> splits into 2 cells
+  const stepMask = new Uint8Array(w1 * h1);
+  for (let px = 10; px < 40; px++) {
+    for (let py = 45; py <= 68; py++) stepMask[py * w1 + px] = 1;
+  }
+  for (let px = 40; px <= 70; px++) {
+    for (let py = 12; py <= 68; py++) stepMask[py * w1 + px] = 1;
+  }
+  const exStep = extractMeshCellsFromMask(stepMask, w1, h1, { colStep: 1, minRunPx: 2 });
+  assert.equal(exStep.cells.length, 2, `Expected 2 cells for sharp L-step jump, got ${exStep.cells.length}`);
+});
+
+test("extractMeshCellsFromMask & buildImageMeshColoringModel: prevents RBF overshoot needles in white gaps and closes touching cell seams", () => {
+  // 1) Upper band with sharp step (< jumpTol) above a wide white gap + lower band (320x320)
+  const w = 320;
+  const h = 320;
+  const stepGapMask = new Uint8Array(w * h);
+  for (let py = 0; py < h; py++) {
+    for (let px = 40; px <= 280; px++) {
+      const bot = px < 160 ? 70 : 105; // sharp step (~1.4 units < jumpTol)
+      if (py >= 30 && py <= bot) stepGapMask[py * w + px] = 1;
+      if (py >= 230 && py <= 280) stepGapMask[py * w + px] = 1;
+    }
+  }
+  const exStep = extractMeshCellsFromMask(stepGapMask, w, h, { targetCols: 220, minPointsPerCell: 12 });
+  assert.equal(exStep.cells.length, 2);
+
+  // Verify well-conditioned RBF weights and negligible downward overshoot on upper cell L(x)
+  const upperCell = exStep.cells[0];
+  const maxWeight = Math.max(...upperCell.wu.map(Math.abs), ...upperCell.wl.map(Math.abs));
+  assert.ok(maxWeight < 15, `Expected bounded RBF weights, got max|w|=${maxWeight}`);
+
+  const mStep = buildImageMeshColoringModel(exStep.cells, { y0: 0 });
+  const upperStrip = mStep.strips[0];
+  const scale = 10 / 250;
+  const trueMinL = (155 - 105) * scale;
+  let fittedMinL = Infinity;
+  for (let k = 0; k <= 500; k++) {
+    const xv = upperStrip.a + ((upperStrip.b - upperStrip.a) * k) / 500;
+    const lv = mStep.y0 + upperStrip.evalLowerRel(xv);
+    if (lv < fittedMinL) fittedMinL = lv;
+  }
+  assert.ok(
+    trueMinL - fittedMinL < 0.25,
+    `Expected L(x) overshoot < 0.25, got ${(trueMinL - fittedMinL).toFixed(4)}`,
+  );
+
+  // Verify zero oscillation / needle turning points inside the white gap y in [-2.0, 1.0]
+  const nProbe = 100000;
+  const ys = mStep.evalColoringRange(mStep.xMin, mStep.xMax, nProbe);
+  let whiteTurningPts = 0;
+  for (let i = 1; i < nProbe - 1; i++) {
+    const yv = ys[i];
+    if (yv > -2.0 && yv < 1.0) {
+      if ((ys[i] < ys[i - 1] && ys[i] < ys[i + 1]) || (ys[i] > ys[i - 1] && ys[i] > ys[i + 1])) {
+        whiteTurningPts++;
+      }
+    }
+  }
+  assert.equal(whiteTurningPts, 0, `Expected 0 turning points in white gap, got ${whiteTurningPts}`);
+
+  // 2) Donut (160x160) -> touching left cap and top/bottom arcs share an exact midpoint seam (evalWin >= 0.45)
+  const dw = 160;
+  const dh = 160;
+  const donutMask = new Uint8Array(dw * dh);
+  for (let py = 0; py < dh; py++) {
+    for (let px = 0; px < dw; px++) {
+      const r = Math.hypot(px - 80, py - 80);
+      if (r <= 64 && r >= 34) donutMask[py * dw + px] = 1;
+    }
+  }
+  const exDonut = extractMeshCellsFromMask(donutMask, dw, dh, { colStep: 1, minRunPx: 2 });
+  assert.equal(exDonut.cells.length, 4);
+  const mDonut = buildImageMeshColoringModel(exDonut.cells, { y0: 0 });
+  const leftCap = mDonut.strips[0];
+  const topArc = mDonut.strips[1];
+  assert.ok(
+    Math.abs(leftCap.b - topArc.a) < 1e-9,
+    `Expected touching seam alignment leftCap.b=${leftCap.b} == topArc.a=${topArc.a}`,
+  );
+  const seamX = 0.5 * (leftCap.b + topArc.a);
+  assert.ok(
+    leftCap.evalWin(seamX) >= 0.45 && topArc.evalWin(seamX) >= 0.45,
+    `Expected evalWin >= 0.45 at seam, got left=${leftCap.evalWin(seamX)}, top=${topArc.evalWin(seamX)}`,
+  );
 });

@@ -1893,18 +1893,191 @@ export function buildMeshColoringModel(regionEntries, options = {}) {
   });
 }
 
-function fitCellRbf(xs, ys, baseY, sigmas, ridge = 1e-4) {
-  const n = xs.length;
-  const kernel = Array.from({ length: n }, (_, i) =>
-    Array.from({ length: n }, (__, j) => {
-      const dx = xs[i] - xs[j];
-      const sj = sigmas[j];
-      const base = Math.exp(-(dx * dx) / (2.0 * sj * sj));
-      return i === j ? base + ridge : base;
-    }),
-  );
-  const rhs = ys.map((y) => y - baseY);
-  return solveLinearSystem(kernel, rhs);
+function computeStableSigmas(dXs, cSpan, minS) {
+  const n = dXs.length;
+  if (n === 0) return [];
+  if (n === 1) return [Math.max(cSpan * 0.5, minS)];
+  const sig = new Array(n);
+  for (let j = 0; j < n; j++) {
+    const dl = j > 0 ? dXs[j] - dXs[j - 1] : dXs[1] - dXs[0];
+    const dr = j < n - 1 ? dXs[j + 1] - dXs[j] : dXs[n - 1] - dXs[n - 2];
+    sig[j] = Math.max(0.9 * Math.sqrt(Math.max(dl * dr, 1e-12)), minS);
+  }
+  // Smooth neighbor sigma ratios so wide basis functions cannot invade dense clusters
+  for (let pass = 0; pass < 3; pass++) {
+    for (let j = 1; j < n; j++) {
+      if (sig[j] > sig[j - 1] * 1.6) sig[j] = sig[j - 1] * 1.6;
+    }
+    for (let j = n - 2; j >= 0; j--) {
+      if (sig[j] > sig[j + 1] * 1.6) sig[j] = sig[j + 1] * 1.6;
+    }
+  }
+  return sig;
+}
+
+function fitCellRbfDense(
+  rawXs,
+  rawYs,
+  dXs,
+  baseY,
+  sigmas,
+  baseRidge = 1e-4,
+  targetW = 10.0,
+  aBound = null,
+  bBound = null,
+) {
+  const n = dXs.length;
+  const mRaw = rawXs.length;
+  if (n === 0 || mRaw === 0) return new Array(n).fill(0);
+
+  const sXs = [];
+  const sYs = [];
+  const sWs = [];
+  if (aBound !== null && aBound !== undefined && aBound < rawXs[0] - 1e-9) {
+    sXs.push(aBound);
+    sYs.push(rawYs[0] - baseY);
+    sWs.push(1.0);
+  }
+  for (let i = 0; i < mRaw; i++) {
+    sXs.push(rawXs[i]);
+    sYs.push(rawYs[i] - baseY);
+    sWs.push(i === 0 || i === mRaw - 1 ? 1.5 : 1.0);
+    if (i < mRaw - 1) {
+      sXs.push(0.5 * (rawXs[i] + rawXs[i + 1]));
+      sYs.push(0.5 * (rawYs[i] + rawYs[i + 1]) - baseY);
+      sWs.push(0.75);
+    }
+  }
+  if (bBound !== null && bBound !== undefined && bBound > rawXs[mRaw - 1] + 1e-9) {
+    sXs.push(bBound);
+    sYs.push(rawYs[mRaw - 1] - baseY);
+    sWs.push(1.0);
+  }
+
+  let maxAbsRel = 0;
+  for (let i = 0; i < sYs.length; i++) {
+    const a = Math.abs(sYs[i]);
+    if (a > maxAbsRel) maxAbsRel = a;
+  }
+  if (maxAbsRel <= 1e-12) {
+    return new Array(n).fill(0);
+  }
+
+  const M = sXs.length;
+  const inv2SigSq = sigmas.map((s) => 1.0 / (2.0 * s * s));
+  const Phi = Array.from({ length: M }, (_, i) => {
+    const row = new Float64Array(n);
+    const x = sXs[i];
+    for (let j = 0; j < n; j++) {
+      const dx = x - dXs[j];
+      row[j] = Math.exp(-(dx * dx) * inv2SigSq[j]);
+    }
+    return row;
+  });
+
+  const AtA0 = Array.from({ length: n }, () => new Array(n).fill(0));
+  const Atb = new Array(n).fill(0);
+  let wSum = 0;
+  for (let i = 0; i < M; i++) {
+    const row = Phi[i];
+    const wi = sWs[i];
+    wSum += wi;
+    const wy = wi * sYs[i];
+    for (let j = 0; j < n; j++) {
+      const rj = row[j];
+      Atb[j] += rj * wy;
+      const wrj = wi * rj;
+      for (let k = j; k < n; k++) {
+        AtA0[j][k] += wrj * row[k];
+      }
+    }
+  }
+  for (let j = 0; j < n; j++) {
+    for (let k = 0; k < j; k++) {
+      AtA0[j][k] = AtA0[k][j];
+    }
+  }
+
+  // Local raw-pixel envelope around each dense sample to detect Gibbs overshoot
+  const locMin = new Float64Array(M);
+  const locMax = new Float64Array(M);
+  let kPtr = 0;
+  let rLeft = 0;
+  let rRight = 0;
+  for (let i = 0; i < M; i++) {
+    const x = sXs[i];
+    while (kPtr < n - 1 && Math.abs(dXs[kPtr + 1] - x) <= Math.abs(dXs[kPtr] - x)) {
+      kPtr++;
+    }
+    const rad = Math.max(2.0 * sigmas[kPtr], 1e-6);
+    while (rLeft > 0 && rawXs[rLeft - 1] >= x - rad) rLeft--;
+    while (rLeft < mRaw - 1 && rawXs[rLeft] < x - rad) rLeft++;
+    if (rRight < rLeft) rRight = rLeft;
+    while (rRight < mRaw - 1 && rawXs[rRight + 1] <= x + rad) rRight++;
+    const loIdx = Math.max(0, rLeft - 1);
+    const hiIdx = Math.min(mRaw - 1, rRight + 1);
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (let k = loIdx; k <= hiIdx; k++) {
+      const y = rawYs[k];
+      if (y < lo) lo = y;
+      if (y > hi) hi = y;
+    }
+    locMin[i] = lo;
+    locMax[i] = hi;
+  }
+
+  const ovTol = Math.max(targetW * 0.012, 0.035);
+  const scaleLam = Math.max(wSum / n, 1.0);
+  let bestW = null;
+  let bestOv = Infinity;
+  let lam = Math.max(Number(baseRidge) || 1e-4, 1e-3);
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const A = AtA0.map((row, j) => {
+      const copy = row.slice();
+      copy[j] += lam * scaleLam;
+      return copy;
+    });
+    const w = solveLinearSystem(A, Atb);
+    let maxOv = 0;
+    for (let i = 0; i < M; i++) {
+      const row = Phi[i];
+      let pred = baseY;
+      for (let j = 0; j < n; j++) {
+        pred += w[j] * row[j];
+      }
+      const ov = Math.max(0, pred - locMax[i], locMin[i] - pred);
+      if (ov > maxOv) maxOv = ov;
+    }
+    if (maxOv < bestOv) {
+      bestOv = maxOv;
+      bestW = w;
+    }
+    if (maxOv <= ovTol) break;
+    lam *= 4.0;
+  }
+  return bestW || new Array(n).fill(0);
+}
+
+function alignTouchingCellBounds(validCells, touchTol) {
+  for (const c of validCells) {
+    c.aBound = null;
+    c.bBound = null;
+  }
+  for (let i = 0; i < validCells.length; i++) {
+    const ci = validCells[i];
+    for (let j = 0; j < validCells.length; j++) {
+      if (i === j) continue;
+      const cj = validCells[j];
+      if (ci.colEnd + 1 !== cj.colStart) continue;
+      const ov = Math.min(ci.lastU, cj.us[0]) - Math.max(ci.lastL, cj.ls[0]);
+      if (ov >= -touchTol) {
+        const midX = 0.5 * (ci.xs[ci.xs.length - 1] + cj.xs[0]);
+        ci.bBound = midX;
+        cj.aBound = midX;
+      }
+    }
+  }
 }
 
 export function extractMeshCellsFromMask(mask, width, height, options = {}) {
@@ -1975,12 +2148,14 @@ export function extractMeshCellsFromMask(mask, width, height, options = {}) {
     cols.push(x1);
   }
 
-  const jumpTol = effectiveSpan * 0.045;
+  const jumpTol = effectiveSpan * 0.16;
+  const touchTol = scale * Math.max(1.5, step * 1.1);
   const minWidthMath = effectiveSpan * 0.0025;
   let active = [];
   const finished = [];
 
-  for (const px of cols) {
+  for (let colIdx = 0; colIdx < cols.length; colIdx++) {
+    const px = cols[colIdx];
     const xVal = (px - cxPx) * scale;
     const runs = [];
     let py = y0Px;
@@ -2001,38 +2176,63 @@ export function extractMeshCellsFromMask(mask, width, height, options = {}) {
       }
     }
 
-    const pairs = [];
-    for (let ci = 0; ci < active.length; ci++) {
-      const cell = active[ci];
-      const cl = cell.lastL;
-      const cu = cell.lastU;
-      const hOld = Math.max(cu - cl, targetW * 0.004);
-      for (let ri = 0; ri < runs.length; ri++) {
+    const nA = active.length;
+    const nR = runs.length;
+    const strictLinks = Array.from({ length: nA }, () => new Array(nR).fill(false));
+    const cellHasStrict = new Array(nA).fill(false);
+    const runHasStrict = new Array(nR).fill(false);
+    const overlaps = Array.from({ length: nA }, () => new Float64Array(nR));
+
+    for (let ci = 0; ci < nA; ci++) {
+      const cl = active[ci].lastL;
+      const cu = active[ci].lastU;
+      for (let ri = 0; ri < nR; ri++) {
         const [rl, ru] = runs[ri];
         const ov = Math.min(cu, ru) - Math.max(cl, rl);
-        if (ov <= 0) continue;
-        const hNew = Math.max(ru - rl, targetW * 0.004);
-        const ratio = Math.max(hOld / hNew, hNew / hOld);
-        if (ratio < 1.75 && Math.abs(cu - ru) < jumpTol && Math.abs(cl - rl) < jumpTol) {
-          pairs.push({ score: ov / Math.max(hOld, hNew), ci, ri });
+        overlaps[ci][ri] = ov;
+        if (ov > 0) {
+          strictLinks[ci][ri] = true;
+          cellHasStrict[ci] = true;
+          runHasStrict[ri] = true;
         }
       }
     }
 
-    pairs.sort((a, b) => b.score - a.score);
-    const usedC = new Set();
+    const edges = Array.from({ length: nA }, () => new Array(nR).fill(false));
+    const cellDegree = new Int32Array(nA);
+    const runDegree = new Int32Array(nR);
+    for (let ci = 0; ci < nA; ci++) {
+      for (let ri = 0; ri < nR; ri++) {
+        const connected =
+          strictLinks[ci][ri] ||
+          (!cellHasStrict[ci] && !runHasStrict[ri] && overlaps[ci][ri] >= -touchTol);
+        if (connected) {
+          edges[ci][ri] = true;
+          cellDegree[ci] += 1;
+          runDegree[ri] += 1;
+        }
+      }
+    }
+
     const usedR = new Set();
     const cToR = new Map();
-    for (const p of pairs) {
-      if (!usedC.has(p.ci) && !usedR.has(p.ri)) {
-        usedC.add(p.ci);
-        usedR.add(p.ri);
-        cToR.set(p.ci, p.ri);
+    for (let ci = 0; ci < nA; ci++) {
+      if (cellDegree[ci] !== 1) continue;
+      for (let ri = 0; ri < nR; ri++) {
+        if (!edges[ci][ri] || runDegree[ri] !== 1) continue;
+        const cl = active[ci].lastL;
+        const cu = active[ci].lastU;
+        const [rl, ru] = runs[ri];
+        if (Math.abs(cu - ru) < jumpTol && Math.abs(cl - rl) < jumpTol) {
+          cToR.set(ci, ri);
+          usedR.add(ri);
+        }
+        break;
       }
     }
 
     const nextActive = [];
-    for (let ci = 0; ci < active.length; ci++) {
+    for (let ci = 0; ci < nA; ci++) {
       const cell = active[ci];
       if (cToR.has(ci)) {
         const [rl, ru] = runs[cToR.get(ci)];
@@ -2041,13 +2241,14 @@ export function extractMeshCellsFromMask(mask, width, height, options = {}) {
         cell.us.push(ru);
         cell.lastL = rl;
         cell.lastU = ru;
+        cell.colEnd = colIdx;
         nextActive.push(cell);
       } else {
         finished.push(cell);
       }
     }
 
-    for (let ri = 0; ri < runs.length; ri++) {
+    for (let ri = 0; ri < nR; ri++) {
       if (!usedR.has(ri)) {
         const [rl, ru] = runs[ri];
         nextActive.push({
@@ -2056,6 +2257,8 @@ export function extractMeshCellsFromMask(mask, width, height, options = {}) {
           us: [ru],
           lastL: rl,
           lastU: ru,
+          colStart: colIdx,
+          colEnd: colIdx,
         });
       }
     }
@@ -2064,6 +2267,7 @@ export function extractMeshCellsFromMask(mask, width, height, options = {}) {
   finished.push(...active);
 
   let valid = finished.filter((c) => c.xs.length >= 2 && c.xs[c.xs.length - 1] - c.xs[0] >= minWidthMath);
+  valid = stitchAdjacentCells(valid, cols, mask, w, h, cyPx, scale, touchTol, jumpTol);
   if (valid.length === 0) {
     throw new Error("有効な塗り領域が抽出できませんでした。しきい値を調整してください。");
   }
@@ -2078,6 +2282,7 @@ export function extractMeshCellsFromMask(mask, width, height, options = {}) {
       .map((item) => item.cell);
   }
 
+  alignTouchingCellBounds(valid, touchTol);
   const fitted = fitExtractedCells(valid, maxPts, effectiveSpan, ridge, null, minPts);
   return {
     cells: fitted.cells,
@@ -2092,6 +2297,98 @@ export function extractMeshCellsFromMask(mask, width, height, options = {}) {
       },
     },
   };
+}
+
+function stitchAdjacentCells(validCells, cols, mask, w, h, cyPx, scale, touchTol, jumpTol) {
+  if (validCells.length <= 1) {
+    return validCells;
+  }
+
+  const colInkInRange = (px, yMinMath, yMaxMath) => {
+    const pyTop = Math.max(0, Math.floor(cyPx - yMaxMath / scale) - 1);
+    const pyBot = Math.min(h - 1, Math.ceil(cyPx - yMinMath / scale) + 1);
+    for (let py = pyTop; py <= pyBot; py++) {
+      if (mask[py * w + px]) return true;
+    }
+    return false;
+  };
+
+  const canPair = (a, b) => {
+    const diff = b.colStart - a.colEnd;
+    if (diff < 1 || diff > 2) return false;
+    const bl = b.ls[0];
+    const bu = b.us[0];
+    const ov = Math.min(a.lastU, bu) - Math.max(a.lastL, bl);
+    if (ov < -touchTol) return false;
+    if (Math.abs(a.lastU - bu) >= jumpTol || Math.abs(a.lastL - bl) >= jumpTol) {
+      return false;
+    }
+    if (diff === 2) {
+      const midPx = cols[a.colEnd + 1];
+      if (!colInkInRange(midPx, Math.min(a.lastL, bl), Math.max(a.lastU, bu))) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const cells = validCells.slice();
+  let merged = true;
+  while (merged) {
+    merged = false;
+    const outPartners = new Map();
+    const inPartners = new Map();
+    for (let i = 0; i < cells.length; i++) {
+      for (let j = 0; j < cells.length; j++) {
+        if (i === j) continue;
+        if (canPair(cells[i], cells[j])) {
+          if (!outPartners.has(i)) outPartners.set(i, []);
+          outPartners.get(i).push(j);
+          if (!inPartners.has(j)) inPartners.set(j, []);
+          inPartners.get(j).push(i);
+        }
+      }
+    }
+
+    for (const [i, outs] of outPartners.entries()) {
+      if (outs.length !== 1) continue;
+      const j = outs[0];
+      const ins = inPartners.get(j);
+      if (!ins || ins.length !== 1) continue;
+
+      const a = cells[i];
+      const b = cells[j];
+      const vMin = Math.min(a.lastL, b.ls[0]);
+      const vMax = Math.max(a.lastU, b.us[0]);
+      let blocked = false;
+      for (let k = 0; k < cells.length; k++) {
+        if (k === i || k === j) continue;
+        const c = cells[k];
+        if (c.colStart <= b.colStart && c.colEnd >= a.colEnd) {
+          const kA = Math.max(0, Math.min(c.xs.length - 1, a.colEnd - c.colStart));
+          const kB = Math.max(0, Math.min(c.xs.length - 1, b.colStart - c.colStart));
+          const cMin = Math.min(c.ls[kA], c.ls[kB]);
+          const cMax = Math.max(c.us[kA], c.us[kB]);
+          if (Math.min(vMax, cMax) - Math.max(vMin, cMin) >= -touchTol) {
+            blocked = true;
+            break;
+          }
+        }
+      }
+      if (blocked) continue;
+
+      a.xs.push(...b.xs);
+      a.ls.push(...b.ls);
+      a.us.push(...b.us);
+      a.lastL = b.lastL;
+      a.lastU = b.lastU;
+      a.colEnd = b.colEnd;
+      cells.splice(j, 1);
+      merged = true;
+      break;
+    }
+  }
+  return cells;
 }
 
 function computeCellArea(c) {
@@ -2233,23 +2530,36 @@ function fitExtractedCells(validCells, maxPts, targetW, ridge, extraMapper = nul
     const indices = selectAdaptiveCellIndices(c.xs, c.us, c.ls, targetW, maxPts, minPts);
 
     const dXs = indices.map((i) => c.xs[i]);
-    const dLs = indices.map((i) => c.ls[i]);
-    const dUs = indices.map((i) => c.us[i]);
-    const cSpan = Math.max(dXs[dXs.length - 1] - dXs[0], 0.02 * (targetW / 10.0));
+    const a = c.aBound !== null && c.aBound !== undefined ? c.aBound : dXs[0];
+    const b = c.bBound !== null && c.bBound !== undefined ? c.bBound : dXs[dXs.length - 1];
+    const cSpan = Math.max(b - a, 0.02 * (targetW / 10.0));
     const minS = Math.max(cSpan * 0.015, minSigmaFloor);
-    const sigmas = dXs.map((xv, j) => {
-      if (dXs.length <= 1) return Math.max(cSpan * 0.5, minS);
-      const dl = j > 0 ? xv - dXs[j - 1] : dXs[1] - dXs[0];
-      const dr = j < dXs.length - 1 ? dXs[j + 1] - xv : dXs[dXs.length - 1] - dXs[dXs.length - 2];
-      return Math.max(0.95 * 0.5 * (dl + dr), minS);
-    });
+    const sigmas = computeStableSigmas(dXs, cSpan, minS);
 
-    const u0 = dUs.reduce((acc, v) => acc + v, 0) / dUs.length;
-    const l0 = dLs.reduce((acc, v) => acc + v, 0) / dLs.length;
-    const wu = fitCellRbf(dXs, dUs, u0, sigmas, ridge);
-    const wl = fitCellRbf(dXs, dLs, l0, sigmas, ridge);
-    const a = dXs[0];
-    const b = dXs[dXs.length - 1];
+    const u0 = c.us.reduce((acc, v) => acc + v, 0) / c.us.length;
+    const l0 = c.ls.reduce((acc, v) => acc + v, 0) / c.ls.length;
+    const wu = fitCellRbfDense(
+      c.xs,
+      c.us,
+      dXs,
+      u0,
+      sigmas,
+      ridge,
+      targetW,
+      c.aBound ?? null,
+      c.bBound ?? null,
+    );
+    const wl = fitCellRbfDense(
+      c.xs,
+      c.ls,
+      dXs,
+      l0,
+      sigmas,
+      ridge,
+      targetW,
+      c.aBound ?? null,
+      c.bBound ?? null,
+    );
     const winAlpha = Math.max(
       200.0 * alphaScale,
       Math.min(340.0 * alphaScale, 28.0 / Math.max(cSpan, 0.04 * (targetW / 10.0))),
@@ -2257,8 +2567,8 @@ function fitExtractedCells(validCells, maxPts, targetW, ridge, extraMapper = nul
 
     if (a < xMin) xMin = a;
     if (b > xMax) xMax = b;
-    for (const v of dLs) if (v < yMin) yMin = v;
-    for (const v of dUs) if (v > yMax) yMax = v;
+    for (const v of c.ls) if (v < yMin) yMin = v;
+    for (const v of c.us) if (v > yMax) yMax = v;
     totalGaussians += 2 * dXs.length;
 
     const base = {
@@ -2627,6 +2937,295 @@ function formatEffectiveFillExprs(fm, assignedHoles, switchExpr, fmt, decimals, 
   return { uExpr, lExpr };
 }
 
+function buildHeightScanMeta(model, fmt, decimals) {
+  const factor = 10 ** decimals;
+  const wStr = fmtNum(model.omega, decimals);
+  const yTopRelRounded = Math.round(Number(model.yTopRel) * factor) / factor;
+  const yTopRelStr = fmtNum(yTopRelRounded, decimals);
+  const ySpanStr = fmtPositiveDenom(model.ySpan, decimals);
+  const csStr = fmtPositiveDenom(model.scaleCs, decimals);
+
+  let scanExpr;
+  if (fmt === "desmos") {
+    scanExpr = `\\frac{1-\\cos\\left(${wStr}x\\right)}{2}`;
+  } else if (fmt === "text") {
+    scanExpr = `((1-cos(${wStr}*x))/2)`;
+  } else {
+    scanExpr = `((1 - np.cos(${wStr}*x))/2)`;
+  }
+
+  const spanTerm = ySpanStr === "1" ? scanExpr : formatMulExpr(ySpanStr, scanExpr, fmt);
+  const yScanExpr =
+    Math.abs(yTopRelRounded) < 0.5 * (10 ** -decimals) ? `-${spanTerm}` : `${yTopRelStr} - ${spanTerm}`;
+  const y0Rounded = Math.round(Number(model.y0) * factor) / factor;
+  const includeY0 = Math.abs(y0Rounded) >= 10 ** -decimals;
+  const y0Prefix = includeY0 ? `${fmtNum(y0Rounded, decimals)} + ` : "";
+
+  return {
+    csStr,
+    yScanExpr,
+    y0Prefix,
+    deltaStr: model.deltaStr || HEIGHT_SCAN_DELTA_STR,
+    joiner: fmt === "text" ? "+" : " + ",
+  };
+}
+
+function resolveStripCenterHalfExpr(s, fmt, decimals) {
+  const uRelExpr = s.formatUpperRel(fmt, decimals);
+  const lRelExpr = s.formatLowerRel(fmt, decimals);
+  if (typeof s.formatCenterRel === "function" && typeof s.formatHalfAmp === "function") {
+    return {
+      ycRelExpr: s.formatCenterRel(fmt, decimals),
+      halfAmpExpr: s.formatHalfAmp(fmt, decimals),
+      uRelExpr,
+      lRelExpr,
+    };
+  }
+  if (uRelExpr === "0" && lRelExpr === "0") {
+    return { ycRelExpr: "0", halfAmpExpr: "0", uRelExpr, lRelExpr };
+  }
+  const lRelSafe = lRelExpr.startsWith("-") ? wrapParens(lRelExpr, fmt) : lRelExpr;
+  const lRelSubParen = wrapParens(lRelExpr, fmt);
+  if (fmt === "desmos") {
+    return {
+      ycRelExpr: `0.5\\left(${uRelExpr} + ${lRelSafe}\\right)`,
+      halfAmpExpr: `0.5\\left(${uRelExpr} - ${lRelSubParen}\\right)`,
+      uRelExpr,
+      lRelExpr,
+    };
+  }
+  return {
+    ycRelExpr: `0.5*(${uRelExpr} + ${lRelSafe})`,
+    halfAmpExpr: `0.5*(${uRelExpr} - ${lRelSubParen})`,
+    uRelExpr,
+    lRelExpr,
+  };
+}
+
+export function formatMeshFormulaParts(model, fmt = "desmos", decimals = 4, target = "f") {
+  if (fmt !== "desmos" && fmt !== "text" && fmt !== "python") {
+    throw new Error(`未対応の出力形式です: ${fmt}`);
+  }
+  if (target !== "f" && target !== "u" && target !== "l") {
+    throw new Error(`未対応の対象関数です: ${target}`);
+  }
+  if (!model || !model.isMesh || model.meshMode !== "height-scan" || target !== "f") {
+    return [
+      {
+        id: target,
+        label: target === "f" ? "y = f(x)" : `${target.toUpperCase()}(x)`,
+        formula: formatMeshFormula(model, fmt, decimals, target, { useHelpers: false }),
+        isFinal: true,
+      },
+    ];
+  }
+
+  const { csStr, yScanExpr, y0Prefix, deltaStr, joiner } = buildHeightScanMeta(model, fmt, decimals);
+  const parts = [];
+  const qHelperNames = [];
+  const qSqHelperNames = [];
+  const mProdHelperNames = [];
+  const aProdHelperNames = [];
+
+  parts.push({
+    id: "s",
+    label: fmt === "desmos" ? "s(x,u)" : fmt === "python" ? "s" : "s(x)",
+    formula:
+      fmt === "desmos"
+        ? `s\\left(x,u\\right) = ${yScanExpr}`
+        : fmt === "text"
+          ? `s(x) = ${yScanExpr}`
+          : `s = ${yScanExpr}`,
+    isFinal: false,
+  });
+
+  for (let sIdx = 0; sIdx < model.strips.length; sIdx++) {
+    const s = model.strips[sIdx];
+    const cellNum = sIdx + 1;
+    const winExpr = formatWindowExpr(s.a, s.b, s.winAlpha, fmt, decimals);
+    const { ycRelExpr, halfAmpExpr } = resolveStripCenterHalfExpr(s, fmt, decimals);
+
+    if (fmt === "desmos") {
+      parts.push({
+        id: `m${cellNum}`,
+        label: `m${cellNum}(x,u)`,
+        formula: `m_{${cellNum}}\\left(x,u\\right) = ${ycRelExpr}`,
+        isFinal: false,
+      });
+      parts.push({
+        id: `h${cellNum}`,
+        label: `h${cellNum}(x,u)`,
+        formula: `h_{${cellNum}}\\left(x,u\\right) = ${halfAmpExpr}`,
+        isFinal: false,
+      });
+      const dHelp = formatMulExpr(
+        csStr,
+        `\\left(m_{${cellNum}}\\left(x,u\\right) - s\\left(x,u\\right)\\right)`,
+        fmt,
+      );
+      parts.push({
+        id: `q${cellNum}`,
+        label: `q${cellNum}(x,u)`,
+        formula: `q_{${cellNum}}\\left(x,u\\right) = \\frac{${winExpr}}{\\left(1+\\left(${dHelp}\\right)^{2}\\right)^{${HEIGHT_SCAN_POWER}}}`,
+        isFinal: false,
+      });
+      const qRef = `q_{${cellNum}}\\left(x,u\\right)`;
+      qHelperNames.push(qRef);
+      qSqHelperNames.push(`${qRef}^{2}`);
+      mProdHelperNames.push(`${qRef}m_{${cellNum}}\\left(x,u\\right)`);
+      aProdHelperNames.push(`${qRef}h_{${cellNum}}\\left(x,u\\right)`);
+    } else if (fmt === "text") {
+      parts.push({
+        id: `m${cellNum}`,
+        label: `m${cellNum}(x)`,
+        formula: `m${cellNum}(x) = ${ycRelExpr}`,
+        isFinal: false,
+      });
+      parts.push({
+        id: `h${cellNum}`,
+        label: `h${cellNum}(x)`,
+        formula: `h${cellNum}(x) = ${halfAmpExpr}`,
+        isFinal: false,
+      });
+      const dHelp = `${csStr}*(m${cellNum}(x) - s(x))`;
+      parts.push({
+        id: `q${cellNum}`,
+        label: `q${cellNum}(x)`,
+        formula: `q${cellNum}(x) = ${winExpr}/((1+(${dHelp})^2)^${HEIGHT_SCAN_POWER})`,
+        isFinal: false,
+      });
+      const qRef = `q${cellNum}(x)`;
+      qHelperNames.push(qRef);
+      qSqHelperNames.push(`(${qRef}^2)`);
+      mProdHelperNames.push(`${qRef}*m${cellNum}(x)`);
+      aProdHelperNames.push(`${qRef}*h${cellNum}(x)`);
+    } else {
+      parts.push({
+        id: `m${cellNum}`,
+        label: `m${cellNum}`,
+        formula: `m${cellNum} = ${ycRelExpr}`,
+        isFinal: false,
+      });
+      parts.push({
+        id: `h${cellNum}`,
+        label: `h${cellNum}`,
+        formula: `h${cellNum} = ${halfAmpExpr}`,
+        isFinal: false,
+      });
+      const dHelp = `${csStr} * (m${cellNum} - s)`;
+      parts.push({
+        id: `q${cellNum}`,
+        label: `q${cellNum}`,
+        formula: `q${cellNum} = ${winExpr} / ((1 + (${dHelp})**2)**${HEIGHT_SCAN_POWER})`,
+        isFinal: false,
+      });
+      const qRef = `q${cellNum}`;
+      qHelperNames.push(qRef);
+      qSqHelperNames.push(`(${qRef}**2)`);
+      mProdHelperNames.push(`${qRef} * m${cellNum}`);
+      aProdHelperNames.push(`${qRef} * h${cellNum}`);
+    }
+  }
+
+  const pPow = model.purityPower || HEIGHT_SCAN_PURITY_POWER;
+  const kStr = fmtNum(model.k, decimals);
+  if (fmt === "desmos") {
+    parts.push({
+      id: "Q",
+      label: "Q(x,u)",
+      formula: `Q\\left(x,u\\right) = ${qHelperNames.join(joiner)} + ${deltaStr}`,
+      isFinal: false,
+    });
+    parts.push({
+      id: "M",
+      label: "M(x,u)",
+      formula: `M\\left(x,u\\right) = ${mProdHelperNames.join(joiner)}`,
+      isFinal: false,
+    });
+    parts.push({
+      id: "A",
+      label: "A(x,u)",
+      formula: `A\\left(x,u\\right) = ${aProdHelperNames.join(joiner)}`,
+      isFinal: false,
+    });
+    parts.push({
+      id: "P",
+      label: "P(x,u)",
+      formula: `P\\left(x,u\\right) = \\left(\\frac{${qSqHelperNames.join(joiner)}}{Q\\left(x,u\\right)^{2}}\\right)^{${pPow}}`,
+      isFinal: false,
+    });
+    parts.push({
+      id: "y",
+      label: "y = f(x)",
+      formula: `y = ${y0Prefix}\\frac{M\\left(x,0\\right) + A\\left(x,0\\right)P\\left(x,0\\right)\\sin\\left(${kStr}x\\right)}{Q\\left(x,0\\right)}`,
+      isFinal: true,
+    });
+  } else if (fmt === "text") {
+    parts.push({
+      id: "Q",
+      label: "Q(x)",
+      formula: `Q(x) = ${qHelperNames.join(joiner)}+${deltaStr}`,
+      isFinal: false,
+    });
+    parts.push({
+      id: "M",
+      label: "M(x)",
+      formula: `M(x) = ${mProdHelperNames.join(joiner)}`,
+      isFinal: false,
+    });
+    parts.push({
+      id: "A",
+      label: "A(x)",
+      formula: `A(x) = ${aProdHelperNames.join(joiner)}`,
+      isFinal: false,
+    });
+    parts.push({
+      id: "P",
+      label: "P(x)",
+      formula: `P(x) = ((${qSqHelperNames.join(joiner)})/(Q(x)^2))^${pPow}`,
+      isFinal: false,
+    });
+    parts.push({
+      id: "y",
+      label: "y = f(x)",
+      formula: `y = ${y0Prefix}(M(x) + A(x)*P(x)*sin(${kStr}*x))/Q(x)`,
+      isFinal: true,
+    });
+  } else {
+    parts.push({
+      id: "Q",
+      label: "Q",
+      formula: `Q = ${qHelperNames.join(joiner)} + ${deltaStr}`,
+      isFinal: false,
+    });
+    parts.push({
+      id: "M",
+      label: "M",
+      formula: `M = ${mProdHelperNames.join(joiner)}`,
+      isFinal: false,
+    });
+    parts.push({
+      id: "A",
+      label: "A",
+      formula: `A = ${aProdHelperNames.join(joiner)}`,
+      isFinal: false,
+    });
+    parts.push({
+      id: "P",
+      label: "P",
+      formula: `P = ((${qSqHelperNames.join(joiner)}) / (Q**2))**${pPow}`,
+      isFinal: false,
+    });
+    parts.push({
+      id: "y",
+      label: "y",
+      formula: `y = ${y0Prefix}(M + A * P * np.sin(${kStr}*x)) / Q`,
+      isFinal: true,
+    });
+  }
+  return parts;
+}
+
 export function formatMeshFormula(model, fmt = "desmos", decimals = 4, target = "f", options = {}) {
   const { useHelpers = false } = options || {};
   if (fmt !== "desmos" && fmt !== "text" && fmt !== "python") {
@@ -2653,25 +3252,13 @@ export function formatMeshFormula(model, fmt = "desmos", decimals = 4, target = 
       true,
     ));
   } else if (model.meshMode === "height-scan") {
-    const factor = 10 ** decimals;
-    const wStr = fmtNum(model.omega, decimals);
-    const yTopRelRounded = Math.round(Number(model.yTopRel) * factor) / factor;
-    const yTopRelStr = fmtNum(yTopRelRounded, decimals);
-    const ySpanStr = fmtPositiveDenom(model.ySpan, decimals);
-    const csStr = fmtPositiveDenom(model.scaleCs, decimals);
-
-    let scanExpr;
-    if (fmt === "desmos") {
-      scanExpr = `\\frac{1-\\cos\\left(${wStr}x\\right)}{2}`;
-    } else if (fmt === "text") {
-      scanExpr = `((1-cos(${wStr}*x))/2)`;
-    } else {
-      scanExpr = `((1 - np.cos(${wStr}*x))/2)`;
+    if (target === "f" && useHelpers) {
+      return formatMeshFormulaParts(model, fmt, decimals, target)
+        .map((part) => part.formula)
+        .join("\n");
     }
 
-    const spanTerm = ySpanStr === "1" ? scanExpr : formatMulExpr(ySpanStr, scanExpr, fmt);
-    const yScanExpr =
-      Math.abs(yTopRelRounded) < 0.5 * (10 ** -decimals) ? `-${spanTerm}` : `${yTopRelStr} - ${spanTerm}`;
+    const { csStr, yScanExpr, y0Prefix, deltaStr, joiner } = buildHeightScanMeta(model, fmt, decimals);
     const yScanParen = wrapParens(yScanExpr, fmt);
 
     const qTerms = [];
@@ -2680,93 +3267,11 @@ export function formatMeshFormula(model, fmt = "desmos", decimals = 4, target = 
     const lNumTerms = [];
     const mNumTerms = [];
     const aNumTerms = [];
-    const helperLines = [];
-    const qHelperNames = [];
-    const qSqHelperNames = [];
-    const mProdHelperNames = [];
-    const aProdHelperNames = [];
-
-    if (target === "f" && useHelpers) {
-      if (fmt === "desmos") {
-        helperLines.push(`s\\left(x\\right) = ${yScanExpr}`);
-      } else if (fmt === "text") {
-        helperLines.push(`s(x) = ${yScanExpr}`);
-      } else {
-        helperLines.push(`s = ${yScanExpr}`);
-      }
-    }
 
     for (let sIdx = 0; sIdx < model.strips.length; sIdx++) {
       const s = model.strips[sIdx];
-      const cellNum = sIdx + 1;
       const winExpr = formatWindowExpr(s.a, s.b, s.winAlpha, fmt, decimals);
-      const uRelExpr = s.formatUpperRel(fmt, decimals);
-      const lRelExpr = s.formatLowerRel(fmt, decimals);
-
-      let ycRelExpr;
-      let halfAmpExpr;
-      if (typeof s.formatCenterRel === "function" && typeof s.formatHalfAmp === "function") {
-        ycRelExpr = s.formatCenterRel(fmt, decimals);
-        halfAmpExpr = s.formatHalfAmp(fmt, decimals);
-      } else if (uRelExpr === "0" && lRelExpr === "0") {
-        ycRelExpr = "0";
-        halfAmpExpr = "0";
-      } else {
-        const lRelSafe = lRelExpr.startsWith("-") ? wrapParens(lRelExpr, fmt) : lRelExpr;
-        const lRelSubParen = wrapParens(lRelExpr, fmt);
-        if (fmt === "desmos") {
-          ycRelExpr = `0.5\\left(${uRelExpr} + ${lRelSafe}\\right)`;
-          halfAmpExpr = `0.5\\left(${uRelExpr} - ${lRelSubParen}\\right)`;
-        } else {
-          ycRelExpr = `0.5*(${uRelExpr} + ${lRelSafe})`;
-          halfAmpExpr = `0.5*(${uRelExpr} - ${lRelSubParen})`;
-        }
-      }
-
-      if (target === "f" && useHelpers) {
-        if (fmt === "desmos") {
-          helperLines.push(`m_{${cellNum}}\\left(x\\right) = ${ycRelExpr}`);
-          helperLines.push(`h_{${cellNum}}\\left(x\\right) = ${halfAmpExpr}`);
-          const dHelp = formatMulExpr(
-            csStr,
-            `\\left(m_{${cellNum}}\\left(x\\right) - s\\left(x\\right)\\right)`,
-            fmt,
-          );
-          helperLines.push(
-            `q_{${cellNum}}\\left(x\\right) = \\frac{${winExpr}}{\\left(1+\\left(${dHelp}\\right)^{2}\\right)^{${HEIGHT_SCAN_POWER}}}`,
-          );
-          const qRef = `q_{${cellNum}}\\left(x\\right)`;
-          qHelperNames.push(qRef);
-          qSqHelperNames.push(`${qRef}^{2}`);
-          mProdHelperNames.push(`${qRef}m_{${cellNum}}\\left(x\\right)`);
-          aProdHelperNames.push(`${qRef}h_{${cellNum}}\\left(x\\right)`);
-        } else if (fmt === "text") {
-          helperLines.push(`m${cellNum}(x) = ${ycRelExpr}`);
-          helperLines.push(`h${cellNum}(x) = ${halfAmpExpr}`);
-          const dHelp = `${csStr}*(m${cellNum}(x) - s(x))`;
-          helperLines.push(
-            `q${cellNum}(x) = ${winExpr}/((1+(${dHelp})^2)^${HEIGHT_SCAN_POWER})`,
-          );
-          const qRef = `q${cellNum}(x)`;
-          qHelperNames.push(qRef);
-          qSqHelperNames.push(`(${qRef}^2)`);
-          mProdHelperNames.push(`${qRef}*m${cellNum}(x)`);
-          aProdHelperNames.push(`${qRef}*h${cellNum}(x)`);
-        } else {
-          helperLines.push(`m${cellNum} = ${ycRelExpr}`);
-          helperLines.push(`h${cellNum} = ${halfAmpExpr}`);
-          const dHelp = `${csStr} * (m${cellNum} - s)`;
-          helperLines.push(
-            `q${cellNum} = ${winExpr} / ((1 + (${dHelp})**2)**${HEIGHT_SCAN_POWER})`,
-          );
-          const qRef = `q${cellNum}`;
-          qHelperNames.push(qRef);
-          qSqHelperNames.push(`(${qRef}**2)`);
-          mProdHelperNames.push(`${qRef} * m${cellNum}`);
-          aProdHelperNames.push(`${qRef} * h${cellNum}`);
-        }
-        continue;
-      }
+      const { ycRelExpr, halfAmpExpr, uRelExpr, lRelExpr } = resolveStripCenterHalfExpr(s, fmt, decimals);
 
       const dExpr = formatMulExpr(csStr, wrapParens(`${ycRelExpr} - ${yScanParen}`, fmt), fmt);
       let qExpr;
@@ -2788,41 +3293,6 @@ export function formatMeshFormula(model, fmt = "desmos", decimals = 4, target = 
       lNumTerms.push(formatMulExpr(qExpr, wrapParens(lRelExpr, fmt), fmt));
       mNumTerms.push(formatMulExpr(qExpr, wrapParens(ycRelExpr, fmt), fmt));
       aNumTerms.push(formatMulExpr(qExpr, wrapParens(halfAmpExpr, fmt), fmt));
-    }
-
-    const joiner = fmt === "text" ? "+" : " + ";
-    const deltaStr = model.deltaStr || HEIGHT_SCAN_DELTA_STR;
-    const y0Rounded = Math.round(Number(model.y0) * factor) / factor;
-    const includeY0 = Math.abs(y0Rounded) >= 10 ** -decimals;
-    const y0Prefix = includeY0 ? `${fmtNum(y0Rounded, decimals)} + ` : "";
-
-    if (target === "f" && useHelpers) {
-      const pPow = model.purityPower || HEIGHT_SCAN_PURITY_POWER;
-      const kStr = fmtNum(model.k, decimals);
-      if (fmt === "desmos") {
-        helperLines.push(`Q\\left(x\\right) = ${qHelperNames.join(joiner)} + ${deltaStr}`);
-        helperLines.push(`M\\left(x\\right) = ${mProdHelperNames.join(joiner)}`);
-        helperLines.push(`A\\left(x\\right) = ${aProdHelperNames.join(joiner)}`);
-        helperLines.push(
-          `P\\left(x\\right) = \\left(\\frac{${qSqHelperNames.join(joiner)}}{Q\\left(x\\right)^{2}}\\right)^{${pPow}}`,
-        );
-        helperLines.push(
-          `y = ${y0Prefix}\\frac{M\\left(x\\right) + A\\left(x\\right)P\\left(x\\right)\\sin\\left(${kStr}x\\right)}{Q\\left(x\\right)}`,
-        );
-      } else if (fmt === "text") {
-        helperLines.push(`Q(x) = ${qHelperNames.join(joiner)}+${deltaStr}`);
-        helperLines.push(`M(x) = ${mProdHelperNames.join(joiner)}`);
-        helperLines.push(`A(x) = ${aProdHelperNames.join(joiner)}`);
-        helperLines.push(`P(x) = ((${qSqHelperNames.join(joiner)})/(Q(x)^2))^${pPow}`);
-        helperLines.push(`y = ${y0Prefix}(M(x) + A(x)*P(x)*sin(${kStr}*x))/Q(x)`);
-      } else {
-        helperLines.push(`Q = ${qHelperNames.join(joiner)} + ${deltaStr}`);
-        helperLines.push(`M = ${mProdHelperNames.join(joiner)}`);
-        helperLines.push(`A = ${aProdHelperNames.join(joiner)}`);
-        helperLines.push(`P = ((${qSqHelperNames.join(joiner)}) / (Q**2))**${pPow}`);
-        helperLines.push(`y = ${y0Prefix}(M + A * P * np.sin(${kStr}*x)) / Q`);
-      }
-      return helperLines.join("\n");
     }
 
     const qDenom = `${qTerms.join(joiner)} + ${deltaStr}`;
