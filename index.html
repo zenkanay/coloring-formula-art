@@ -282,8 +282,10 @@
     <footer class="bottom-bar">
       <div class="formula-header">
         <label id="formula-label" for="formula-output">生成された数式 (y = f(x)):</label>
+        <span id="formula-meta" class="formula-meta"></span>
       </div>
       <textarea id="formula-output" readonly rows="3" spellcheck="false" placeholder="ここに生成された数式が表示されます"></textarea>
+      <div id="formula-parts-list" class="formula-parts-list hidden" aria-label="補助式一覧"></div>
       <div id="status-bar" class="status-bar">
         「画像を開く」（または画像をドロップ）するか、「黒ブラシ」で絵を描いて「関数を生成」を押してください。
       </div>

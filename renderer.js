@@ -3,6 +3,7 @@ import {
   createHistory,
   extractMeshCellsFromMask,
   formatMeshFormula,
+  formatMeshFormulaParts,
   transformExtractedCells,
 } from "./core.js";
 
@@ -88,7 +89,9 @@ const btnGenerate = document.getElementById("btn-generate");
 const btnCopy = document.getElementById("btn-copy");
 
 const formulaLabel = document.getElementById("formula-label");
+const formulaMeta = document.getElementById("formula-meta");
 const formulaOutput = document.getElementById("formula-output");
+const formulaPartsList = document.getElementById("formula-parts-list");
 const statusBar = document.getElementById("status-bar");
 
 // Offscreen canvases for 60 FPS brush drawing & binary image preview
@@ -1003,6 +1006,57 @@ function resetView(redraw = true) {
   }
 }
 
+function renderFormulaParts(parts) {
+  if (!formulaPartsList) return;
+  if (!parts || parts.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "formula-parts-empty";
+    empty.textContent = "ここに補助式が1行ずつ表示されます（「関数を生成」を押してください）";
+    formulaPartsList.replaceChildren(empty);
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const part of parts) {
+    const row = document.createElement("div");
+    row.className = "formula-part-row";
+
+    const badge = document.createElement("span");
+    badge.className = part.isFinal ? "formula-part-badge is-final" : "formula-part-badge";
+    badge.textContent = part.label;
+
+    const input = document.createElement("input");
+    input.type = "text";
+    input.readOnly = true;
+    input.spellcheck = false;
+    input.className = "formula-part-input";
+    input.value = part.formula;
+    input.addEventListener("focus", () => input.select());
+
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "formula-part-copy";
+    copyBtn.textContent = "コピー";
+    copyBtn.title = `${part.label} をクリップボードにコピー`;
+    copyBtn.addEventListener("click", async () => {
+      try {
+        await writeClipboard(part.formula);
+        copyBtn.textContent = "コピー済 ✓";
+        copyBtn.classList.add("is-copied");
+        setStatus(`${part.label} をコピーしました（${part.formula.length.toLocaleString()}文字）。`);
+      } catch (err) {
+        setStatus(`クリップボードコピーに失敗しました: ${err.message}`);
+      }
+    });
+
+    row.appendChild(badge);
+    row.appendChild(input);
+    row.appendChild(copyBtn);
+    frag.appendChild(row);
+  }
+  formulaPartsList.replaceChildren(frag);
+}
+
 function updateDisplayedFormula() {
   const useHelpers = Boolean(chkHelperFormulas?.checked);
   if (formulaLabel) {
@@ -1010,14 +1064,45 @@ function updateDisplayedFormula() {
       ? "生成された数式 (補助式あり・軽量):"
       : "生成された数式 (y = f(x)):";
   }
+  if (btnCopy) {
+    btnCopy.textContent = useHelpers ? "すべてコピー" : "数式をコピー";
+  }
+
   if (!state.modelResult) {
     state.formulaText = "";
     formulaOutput.value = "";
+    if (formulaMeta) formulaMeta.textContent = "";
+    if (useHelpers) {
+      formulaOutput.classList.add("hidden");
+      formulaPartsList?.classList.remove("hidden");
+      renderFormulaParts([]);
+    } else {
+      formulaOutput.classList.remove("hidden");
+      formulaPartsList?.classList.add("hidden");
+    }
     return;
   }
+
   const fmt = selectFormat.value;
-  state.formulaText = formatMeshFormula(state.modelResult, fmt, 4, "f", { useHelpers });
-  formulaOutput.value = state.formulaText;
+  if (useHelpers) {
+    const parts = formatMeshFormulaParts(state.modelResult, fmt, 4, "f");
+    state.formulaText = parts.map((p) => p.formula).join("\n");
+    formulaOutput.value = state.formulaText;
+    formulaOutput.classList.add("hidden");
+    formulaPartsList?.classList.remove("hidden");
+    renderFormulaParts(parts);
+    if (formulaMeta) {
+      formulaMeta.textContent = `${parts.length}式 / 合計 ${state.formulaText.length.toLocaleString()}文字`;
+    }
+  } else {
+    state.formulaText = formatMeshFormula(state.modelResult, fmt, 4, "f", { useHelpers: false });
+    formulaOutput.value = state.formulaText;
+    formulaOutput.classList.remove("hidden");
+    formulaPartsList?.classList.add("hidden");
+    if (formulaMeta) {
+      formulaMeta.textContent = `${state.formulaText.length.toLocaleString()}文字`;
+    }
+  }
 }
 
 function readParamOverrides() {
@@ -1154,8 +1239,7 @@ function applySnapshot(snap) {
   state.baseExtracted = null;
   state.extracted = null;
   state.modelResult = null;
-  state.formulaText = "";
-  formulaOutput.value = "";
+  updateDisplayedFormula();
   syncUIControls();
   syncCanvasSizeInputs(true);
   drawCanvas();
@@ -1594,8 +1678,7 @@ function loadImageFromDataUrl(dataUrl, fileName) {
       state.baseExtracted = null;
       state.extracted = null;
       state.modelResult = null;
-      state.formulaText = "";
-      formulaOutput.value = "";
+      updateDisplayedFormula();
       if (state.autoK) {
         inputK.value = "";
         state.kValue = "";
@@ -1819,8 +1902,7 @@ btnClear.addEventListener("click", () => {
   state.placement = null;
   state.isDirty = false;
   state.modelResult = null;
-  state.formulaText = "";
-  formulaOutput.value = "";
+  updateDisplayedFormula();
   state.visibility.underlay = true;
   state.visibility.fill = true;
   if (state.autoK) {
