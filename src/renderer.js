@@ -135,7 +135,7 @@ const state = {
   imageMaxDim: Number(imgResolution.value) || 640,
   detail: imgDetail.value || "unlimited",
   customCells: Number(imgCustomCells.value) || 500,
-  minPointsPerCell: Math.max(2, Math.min(32, Math.floor(Number(inputMinCellPts.value) || 10))),
+  minPointsPerCell: Math.max(2, Math.min(32, Math.floor(Number(inputMinCellPts.value) || 12))),
   y0Value: inputY0.value || "0",
   autoK: chkAutoK.checked,
   kValue: "",
@@ -1093,7 +1093,7 @@ function applySnapshot(snap) {
   state.imageMaxDim = Number(snap.imageMaxDim) || 640;
   state.detail = snap.detail;
   state.customCells = snap.customCells;
-  state.minPointsPerCell = Math.max(2, Math.min(32, Math.floor(Number(snap.minPointsPerCell) || 10)));
+  state.minPointsPerCell = Math.max(2, Math.min(32, Math.floor(Number(snap.minPointsPerCell) || 12)));
   state.y0Value = snap.y0Value;
   state.autoK = snap.autoK;
   state.kValue = snap.kValue;
@@ -2250,7 +2250,7 @@ imgCustomCells.addEventListener("change", () => {
 });
 
 function normalizeMinCellPtsInput() {
-  const nextVal = Math.max(2, Math.min(32, Math.floor(Number(inputMinCellPts.value) || 10)));
+  const nextVal = Math.max(2, Math.min(32, Math.floor(Number(inputMinCellPts.value) || 12)));
   inputMinCellPts.value = String(nextVal);
   return nextVal;
 }

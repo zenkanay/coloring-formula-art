@@ -1079,7 +1079,7 @@ test("extractMeshCellsFromMask: adaptive per-cell point count uses minimal point
   }
   const exFlat = extractMeshCellsFromMask(flatMask, fw, fh, { colStep: 1, minRunPx: 2 });
   assert.equal(exFlat.cells.length, 1);
-  assert.equal(exFlat.cells[0].xs.length, 10, `Expected baseline 10 points for flat bar, got ${exFlat.cells[0].xs.length}`);
+  assert.equal(exFlat.cells[0].xs.length, 12, `Expected baseline 12 points for flat bar, got ${exFlat.cells[0].xs.length}`);
 
   // 2) Long wavy band (4 sine cycles on upper contour, 190px wide) -> > 12 points up to 32
   const ww = 220;
