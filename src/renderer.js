@@ -161,6 +161,7 @@ const state = {
     fill: true,
     cells: false,
     underlay: true,
+    frame: true,
   },
   lastLegendSignature: "",
   renderToken: 0,
@@ -548,6 +549,10 @@ function updateLegendOverlay(items) {
       const box = document.createElement("span");
       box.className = "legend-cell-box";
       symbol.appendChild(box);
+    } else if (item.type === "frame-box") {
+      const box = document.createElement("span");
+      box.className = "legend-frame-box";
+      symbol.appendChild(box);
     } else {
       const line = document.createElement("span");
       line.className = "legend-line";
@@ -577,6 +582,7 @@ function syncLegendFromState() {
   if (state.sourceKind !== "none") {
     legendItems.push({ key: "underlay", type: "swatch", color: "#181c24", label: "下絵" });
   }
+  legendItems.push({ key: "frame", type: "frame-box", label: "枠線" });
   updateLegendOverlay(legendItems);
 }
 
@@ -629,8 +635,8 @@ function drawOverlayCanvas() {
   paintOverlayCtx.rect(rect.x, rect.y, rect.w, rect.h);
   paintOverlayCtx.clip();
 
-  // Always draw the active canvas frame
-  {
+  // Draw the active canvas frame when visible
+  if (state.visibility.frame) {
     const fb = state.paintFrameBounds || currentDefaultBounds();
     const tl = dataToScreen(fb.xMin, fb.yMax);
     const br = dataToScreen(fb.xMax, fb.yMin);
