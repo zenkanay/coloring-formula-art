@@ -104,6 +104,15 @@
             </div>
 
             <div class="field-group">
+              <label for="img-resolution">読み込み解像度</label>
+              <select id="img-resolution">
+                <option value="320">標準（最大320px・軽め）</option>
+                <option value="640" selected>高精細（最大640px・標準）</option>
+                <option value="1024">超高精細（最大1024px・重め）</option>
+              </select>
+            </div>
+
+            <div class="field-group">
               <label for="img-detail">細かさ（セル上限）</label>
               <select id="img-detail">
                 <option value="light">軽め（最大35セル）</option>
@@ -120,6 +129,11 @@
             <div id="img-custom-cells-wrap" class="field-group hidden">
               <label for="img-custom-cells">カスタムセル上限（1〜5000）</label>
               <input id="img-custom-cells" type="number" min="1" max="5000" step="10" value="500" />
+            </div>
+
+            <div class="field-group">
+              <label for="input-min-cell-pts" title="直線セルの最小点数です。小さくすると数式が軽くなり、曲線は最大32点まで自動で増えます。">最小点数（セルあたり・2〜32）</label>
+              <input id="input-min-cell-pts" type="number" min="2" max="32" step="1" value="10" />
             </div>
           </div>
         </details>

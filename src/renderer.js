@@ -62,9 +62,11 @@ const imageBinaryControls = document.getElementById("image-binary-controls");
 const imgThreshold = document.getElementById("img-threshold");
 const imgThresholdVal = document.getElementById("img-threshold-val");
 const imgInvert = document.getElementById("img-invert");
+const imgResolution = document.getElementById("img-resolution");
 const imgDetail = document.getElementById("img-detail");
 const imgCustomCellsWrap = document.getElementById("img-custom-cells-wrap");
 const imgCustomCells = document.getElementById("img-custom-cells");
+const inputMinCellPts = document.getElementById("input-min-cell-pts");
 const inputPosX = document.getElementById("input-pos-x");
 const inputPosY = document.getElementById("input-pos-y");
 const chkLockAspect = document.getElementById("chk-lock-aspect");
@@ -130,8 +132,10 @@ const state = {
   formulaText: "",
   threshold: Number(imgThreshold.value) || 128,
   invert: Boolean(imgInvert.checked),
+  imageMaxDim: Number(imgResolution.value) || 640,
   detail: imgDetail.value || "unlimited",
   customCells: Number(imgCustomCells.value) || 500,
+  minPointsPerCell: Math.max(2, Math.min(32, Math.floor(Number(inputMinCellPts.value) || 10))),
   y0Value: inputY0.value || "0",
   autoK: chkAutoK.checked,
   kValue: "",
@@ -1050,8 +1054,10 @@ function captureSnapshot() {
     placement: state.placement ? { ...state.placement } : null,
     threshold: state.threshold,
     invert: state.invert,
+    imageMaxDim: state.imageMaxDim,
     detail: state.detail,
     customCells: state.customCells,
+    minPointsPerCell: state.minPointsPerCell,
     y0Value: state.y0Value,
     autoK: state.autoK,
     kValue: state.kValue,
@@ -1084,8 +1090,10 @@ function applySnapshot(snap) {
 
   state.threshold = snap.threshold;
   state.invert = snap.invert;
+  state.imageMaxDim = Number(snap.imageMaxDim) || 640;
   state.detail = snap.detail;
   state.customCells = snap.customCells;
+  state.minPointsPerCell = Math.max(2, Math.min(32, Math.floor(Number(snap.minPointsPerCell) || 10)));
   state.y0Value = snap.y0Value;
   state.autoK = snap.autoK;
   state.kValue = snap.kValue;
@@ -1097,8 +1105,10 @@ function applySnapshot(snap) {
 
   imgThreshold.value = String(snap.threshold);
   imgInvert.checked = snap.invert;
+  imgResolution.value = String(state.imageMaxDim);
   imgDetail.value = snap.detail;
   imgCustomCells.value = String(snap.customCells);
+  inputMinCellPts.value = String(state.minPointsPerCell);
   inputY0.value = snap.y0Value;
   chkAutoK.checked = snap.autoK;
   inputK.value = snap.kValue;
@@ -1198,6 +1208,13 @@ function applyModelToState(extracted, params) {
   return model;
 }
 
+function getImageExtractOptions(width, height, maxDim) {
+  const dim = Math.max(Number(maxDim) || 640, 320);
+  const targetCols = dim >= 1024 ? 640 : dim >= 640 ? 420 : 220;
+  const minRunPx = Math.max(1, Math.round(Math.max(width, height) * 0.0025));
+  return { targetCols, minRunPx };
+}
+
 function convertAndGenerate({ pushHistory = true, autoResetView = false } = {}) {
   if (state.sourceKind === "none") {
     setStatus("「画像を開く」または「黒ブラシ」で絵を用意してください。");
@@ -1220,7 +1237,13 @@ function convertAndGenerate({ pushHistory = true, autoResetView = false } = {}) 
     if (state.sourceKind === "image" && state.sourceImage) {
       const { width, height, luminance } = state.sourceImage;
       const mask = buildMaskFromLuminance(luminance, state.threshold, state.invert);
-      const raw = extractMeshCellsFromMask(mask, width, height, { maxCells, preserveFrame: false });
+      const extractOpts = getImageExtractOptions(width, height, state.imageMaxDim);
+      const raw = extractMeshCellsFromMask(mask, width, height, {
+        maxCells,
+        minPointsPerCell: state.minPointsPerCell,
+        preserveFrame: false,
+        ...extractOpts,
+      });
       state.baseExtracted = raw;
       applied = state.placement
         ? transformExtractedCells(raw, { ...state.placement, keepAspect: false })
@@ -1233,6 +1256,7 @@ function convertAndGenerate({ pushHistory = true, autoResetView = false } = {}) 
       }
       const raw = extractMeshCellsFromMask(state.paintMask, state.paintWidth, state.paintHeight, {
         maxCells,
+        minPointsPerCell: state.minPointsPerCell,
         preserveFrame: true,
       });
       applied = mapFrameExtracted(raw, state.paintFrameBounds);
@@ -1511,35 +1535,40 @@ function applyCanvasSizeFromInputs() {
   return "applied";
 }
 
+function rasterizeImageElement(img, maxDim) {
+  const limit = Math.max(Number(maxDim) || 640, 64);
+  const scale = Math.min(1.0, limit / Math.max(img.width, img.height, 1));
+  const w = Math.max(4, Math.round(img.width * scale));
+  const h = Math.max(4, Math.round(img.height * scale));
+  const workCanvas = document.createElement("canvas");
+  workCanvas.width = w;
+  workCanvas.height = h;
+  const wCtx = workCanvas.getContext("2d");
+  wCtx.fillStyle = "#ffffff";
+  wCtx.fillRect(0, 0, w, h);
+  wCtx.drawImage(img, 0, 0, w, h);
+  const rgba = wCtx.getImageData(0, 0, w, h).data;
+  const luminance = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    const p = i * 4;
+    const a = rgba[p + 3] / 255;
+    const gray = 0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2];
+    luminance[i] = Math.round(a * gray + (1 - a) * 255);
+  }
+  return { width: w, height: h, luminance };
+}
+
 function loadImageFromDataUrl(dataUrl, fileName) {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
-      const maxDim = 320;
-      const scale = Math.min(1.0, maxDim / Math.max(img.width, img.height, 1));
-      const w = Math.max(4, Math.round(img.width * scale));
-      const h = Math.max(4, Math.round(img.height * scale));
-      const workCanvas = document.createElement("canvas");
-      workCanvas.width = w;
-      workCanvas.height = h;
-      const wCtx = workCanvas.getContext("2d");
-      wCtx.fillStyle = "#ffffff";
-      wCtx.fillRect(0, 0, w, h);
-      wCtx.drawImage(img, 0, 0, w, h);
-      const rgba = wCtx.getImageData(0, 0, w, h).data;
-      const luminance = new Uint8Array(w * h);
-      for (let i = 0; i < w * h; i++) {
-        const p = i * 4;
-        const a = rgba[p + 3] / 255;
-        const gray = 0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2];
-        luminance[i] = Math.round(a * gray + (1 - a) * 255);
-      }
+      const { width: w, height: h, luminance } = rasterizeImageElement(img, state.imageMaxDim);
 
       const prev = captureSnapshot();
       state.placement = null;
       state.sourceKind = "image";
       state.sourceName = fileName;
-      state.sourceImage = { fileName, width: w, height: h, luminance };
+      state.sourceImage = { fileName, width: w, height: h, luminance, img };
       state.currentMaskBounds = computeImageMaskBounds(w, h, luminance);
       state.paintFrameBounds = { ...state.currentMaskBounds };
       const { width: pw, height: ph } = computePaintPixelSize(
@@ -2122,8 +2151,12 @@ imgInvert.addEventListener("change", () => {
   if (state.sourceKind === "image" && state.sourceImage) {
     if (state.modelResult) {
       if (convertAndGenerate({ pushHistory: false, autoResetView: false })) {
+        if (state.placement) {
+          state.paintFrameBounds = { ...state.currentMaskBounds };
+        }
         history.push(prev);
         syncUIControls();
+        drawOverlayCanvas();
       } else {
         state.invert = prev.invert;
         imgInvert.checked = prev.invert;
@@ -2141,6 +2174,54 @@ imgInvert.addEventListener("change", () => {
       syncUIControls();
       drawCanvas();
     }
+  }
+});
+
+imgResolution.addEventListener("change", () => {
+  const prev = captureSnapshot();
+  state.imageMaxDim = Number(imgResolution.value) || 640;
+  if (state.sourceKind === "image" && state.sourceImage?.img) {
+    const { width: w, height: h, luminance } = rasterizeImageElement(
+      state.sourceImage.img,
+      state.imageMaxDim,
+    );
+    state.sourceImage = {
+      fileName: state.sourceImage.fileName,
+      width: w,
+      height: h,
+      luminance,
+      img: state.sourceImage.img,
+    };
+    state.currentMaskBounds = computeImageMaskBounds(w, h, luminance);
+    state.paintFrameBounds = { ...state.currentMaskBounds };
+    syncImageMaskCanvas();
+
+    if (state.modelResult) {
+      if (convertAndGenerate({ pushHistory: false, autoResetView: false })) {
+        if (state.placement) {
+          state.paintFrameBounds = { ...state.currentMaskBounds };
+        }
+        history.push(prev);
+        syncUIControls();
+        drawOverlayCanvas();
+      } else {
+        state.imageMaxDim = prev.imageMaxDim;
+        imgResolution.value = String(prev.imageMaxDim);
+        state.sourceImage = prev.sourceImage;
+        state.currentMaskBounds = { ...prev.currentMaskBounds };
+        state.paintFrameBounds = { ...prev.paintFrameBounds };
+        syncImageMaskCanvas();
+        syncUIControls();
+      }
+    } else {
+      state.isDirty = true;
+      history.push(prev);
+      syncUIControls();
+      drawCanvas();
+      setStatus(`読み込み解像度を最大 ${state.imageMaxDim}px（${w}×${h}）に変更しました。`);
+    }
+  } else {
+    setStatus(`読み込み解像度を最大 ${state.imageMaxDim}px に設定しました（次回読み込み時から適用）。`);
   }
 });
 
@@ -2165,6 +2246,31 @@ imgCustomCells.addEventListener("change", () => {
       history.push(prev);
       syncUIControls();
     }
+  }
+});
+
+function normalizeMinCellPtsInput() {
+  const nextVal = Math.max(2, Math.min(32, Math.floor(Number(inputMinCellPts.value) || 10)));
+  inputMinCellPts.value = String(nextVal);
+  return nextVal;
+}
+
+inputMinCellPts.addEventListener("change", () => {
+  const prev = captureSnapshot();
+  const nextVal = normalizeMinCellPtsInput();
+  if (nextVal === prev.minPointsPerCell) {
+    return;
+  }
+  state.minPointsPerCell = nextVal;
+  if (state.modelResult && state.sourceKind !== "none" && (!state.isDirty || state.sourceKind === "image")) {
+    if (convertAndGenerate({ pushHistory: false, autoResetView: false })) {
+      history.push(prev);
+      syncUIControls();
+    }
+  } else {
+    history.push(prev);
+    syncUIControls();
+    setStatus(`セルあたりの最小点数を ${nextVal} 点に設定しました。`);
   }
 });
 
@@ -2280,6 +2386,9 @@ window.addEventListener("keydown", (e) => {
         convertAndGenerate({ pushHistory: true, autoResetView: false });
       }
       return;
+    }
+    if (active === inputMinCellPts) {
+      state.minPointsPerCell = normalizeMinCellPtsInput();
     }
     if (active === inputK) state.kValue = inputK.value;
     if (active === inputOmega) state.omegaValue = inputOmega.value;

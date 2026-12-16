@@ -1208,3 +1208,65 @@ test("extractMeshCellsFromMask: rectangular preserveFrame keeps 2:1 aspect ratio
   assert.ok(Math.abs(cx - expectedCx) < 0.05, `Expected cx ~${expectedCx}, got ${cx}`);
   assert.ok(Math.abs(cy - expectedCy) < 0.05, `Expected cy ~${expectedCy}, got ${cy}`);
 });
+
+test("extractMeshCellsFromMask: targetCols controls horizontal scan step for fine thin strokes", () => {
+  // 640px wide canvas with a thin 2px-wide vertical notch/gap inside a horizontal band
+  const w = 640;
+  const h = 120;
+  const mask = new Uint8Array(w * h);
+  for (let py = 20; py <= 100; py++) {
+    for (let px = 0; px < w; px++) {
+      // Leave a 2px-wide vertical white slit at px = 319, 320
+      if (px === 319 || px === 320) continue;
+      mask[py * w + px] = 1;
+    }
+  }
+
+  // With coarse default targetCols=220 (step=3), the 2px slit can be skipped -> 1 cell
+  const exCoarse = extractMeshCellsFromMask(mask, w, h, { targetCols: 220, minRunPx: 2 });
+  // With fine targetCols=420 (step=2) or targetCols=640 (step=1), the slit splits cleanly -> 2 cells
+  const exFine = extractMeshCellsFromMask(mask, w, h, { targetCols: 640, minRunPx: 2 });
+  assert.equal(exCoarse.cells.length, 1);
+  assert.equal(exFine.cells.length, 2);
+});
+
+test("extractMeshCellsFromMask: configurable minPointsPerCell=2 keeps flat cells at 2 points while adapting wavy cells up to 32", () => {
+  const fw = 120;
+  const fh = 60;
+  const flatMask = new Uint8Array(fw * fh);
+  for (let py = 20; py <= 40; py++) {
+    for (let px = 15; px < 105; px++) {
+      flatMask[py * fw + px] = 1;
+    }
+  }
+  const exFlat2 = extractMeshCellsFromMask(flatMask, fw, fh, {
+    colStep: 1,
+    minRunPx: 2,
+    minPointsPerCell: 2,
+  });
+  assert.equal(exFlat2.cells.length, 1);
+  assert.equal(exFlat2.cells[0].xs.length, 2);
+  const mFlat2 = buildImageMeshColoringModel(exFlat2.cells, { y0: 0 });
+  assert.ok(Number.isFinite(mFlat2.evalColoring(0)));
+
+  const ww = 220;
+  const wh = 100;
+  const wavyMask = new Uint8Array(ww * wh);
+  for (let px = 15; px < 205; px++) {
+    const t = (px - 15) / 189;
+    const topPy = Math.round(32 - 14 * Math.sin(4 * 2 * Math.PI * t));
+    for (let py = topPy; py <= 82; py++) {
+      wavyMask[py * ww + px] = 1;
+    }
+  }
+  const exWavy2 = extractMeshCellsFromMask(wavyMask, ww, wh, {
+    colStep: 1,
+    minRunPx: 2,
+    minPointsPerCell: 2,
+  });
+  assert.equal(exWavy2.cells.length, 1);
+  assert.ok(
+    exWavy2.cells[0].xs.length >= 13 && exWavy2.cells[0].xs.length <= 32,
+    `Expected wavy cell with minPointsPerCell=2 to adapt between 13..32 pts, got ${exWavy2.cells[0].xs.length}`,
+  );
+});

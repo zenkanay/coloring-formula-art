@@ -1915,7 +1915,9 @@ export function extractMeshCellsFromMask(mask, width, height, options = {}) {
   const {
     targetWidth = 10.0,
     colStep = null,
+    targetCols = 220,
     minRunPx = null,
+    minPointsPerCell = 10,
     maxPointsPerCell = null,
     maxCells = Infinity,
     ridge = 1e-4,
@@ -1931,12 +1933,14 @@ export function extractMeshCellsFromMask(mask, width, height, options = {}) {
   const targetW = Math.max(Number(targetWidth) || 10.0, 0.1);
   const scale = targetW / spanPx;
   const effectiveSpan = preserveFrame ? Math.max(Math.max(bboxW, bboxH) * scale, 0.2) : targetW;
-  const step = Math.max(1, Math.floor(colStep ?? Math.round(bboxW / 220)));
+  const colsLimit = Math.max(16, Number(targetCols) || 220);
+  const step = Math.max(1, Math.floor(colStep ?? Math.round(bboxW / colsLimit)));
   const minRun = Math.max(1, Math.floor(minRunPx ?? Math.round(spanPx * 0.004)));
   const maxPts =
     maxPointsPerCell === null || maxPointsPerCell === undefined
       ? 32
       : Math.max(2, Math.floor(Number(maxPointsPerCell)));
+  const minPts = Math.max(2, Math.min(maxPts, Math.floor(Number(minPointsPerCell) || 10)));
   const cellLimit =
     maxCells === null || maxCells === Infinity || Number(maxCells) <= 0
       ? Infinity
@@ -2053,7 +2057,7 @@ export function extractMeshCellsFromMask(mask, width, height, options = {}) {
       .map((item) => item.cell);
   }
 
-  const fitted = fitExtractedCells(valid, maxPts, effectiveSpan, ridge);
+  const fitted = fitExtractedCells(valid, maxPts, effectiveSpan, ridge, null, minPts);
   return {
     cells: fitted.cells,
     stats: {
@@ -2079,13 +2083,13 @@ function computeCellArea(c) {
   return area;
 }
 
-function selectAdaptiveCellIndices(xs, us, ls, targetW, maxPtsCap) {
+function selectAdaptiveCellIndices(xs, us, ls, targetW, maxPtsCap, minPtsBase = 10) {
   const m = xs.length;
   const limit = Math.min(m, Math.max(2, Math.floor(maxPtsCap)));
   if (m <= 2) {
     return m === 2 ? [0, 1] : [0];
   }
-  const minBase = Math.min(10, limit);
+  const minBase = Math.min(Math.max(2, Math.floor(Number(minPtsBase) || 10)), limit);
   if (m <= minBase) {
     const all = [];
     for (let i = 0; i < m; i++) all.push(i);
@@ -2193,7 +2197,7 @@ function selectAdaptiveCellIndices(xs, us, ls, targetW, maxPtsCap) {
   return selected;
 }
 
-function fitExtractedCells(validCells, maxPts, targetW, ridge, extraMapper = null) {
+function fitExtractedCells(validCells, maxPts, targetW, ridge, extraMapper = null, minPts = 10) {
   validCells.sort((a, b) => a.xs[0] - b.xs[0]);
 
   const alphaScale = 10.0 / targetW;
@@ -2205,7 +2209,7 @@ function fitExtractedCells(validCells, maxPts, targetW, ridge, extraMapper = nul
   let yMax = -Infinity;
 
   const cells = validCells.map((c) => {
-    const indices = selectAdaptiveCellIndices(c.xs, c.us, c.ls, targetW, maxPts);
+    const indices = selectAdaptiveCellIndices(c.xs, c.us, c.ls, targetW, maxPts, minPts);
 
     const dXs = indices.map((i) => c.xs[i]);
     const dLs = indices.map((i) => c.ls[i]);
